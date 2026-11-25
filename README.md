@@ -148,10 +148,12 @@ uv run python evaluation/evaluate_kfold.py --validation_mode ood
 ```bash
 # `ptx.manifests_dir` must point at B's frozen manifests/ (already set in this config);
 # each file's `.sha256` is verified before use.
-# E2 official VinDr test (3,000 images)
+# E2, official test-split subset: the 3,000 VinDr-CXR test images
+# (5-radiologist consensus labels)
 uv run python evaluation/evaluate_kfold.py --validation_mode vindr_test
-# E2-wide, all 18,000 published VinDr images; the metrics file also carries
-# sensitivity_label_any (>=1 reader rule) computed from the same scores
+# E2, all 18,000 published VinDr images (official test 3,000 with consensus
+# labels + train 15,000 with 3 independent readers, no consensus); the metrics
+# file also carries sensitivity_label_any (>=1 reader rule) from the same scores
 uv run python evaluation/evaluate_kfold.py --validation_mode vindr_wide
 # E4 CheXlocalize frontal cohort
 uv run python evaluation/evaluate_kfold.py --validation_mode chexlocalize

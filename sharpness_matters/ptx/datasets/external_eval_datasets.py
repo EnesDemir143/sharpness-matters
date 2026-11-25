@@ -1,4 +1,4 @@
-"""Stage-1 (A) loaders for the added external rows (E2, E2-wide, E4).
+"""Stage-1 (A) loaders for the added external rows (E2, E4).
 
 The author's method is unchanged: VinDr uses the author's `VinDataset` preprocessing
 (global z-normalisation, then per-image min-max, `ToTensor` -> `Resize(antialias=True)`)
@@ -170,7 +170,7 @@ def rle_decode(rle: Mapping[str, Any]) -> np.ndarray:
     return flat.reshape((height, width), order="F")
 
 
-# ---------------------------------------------------------------- VinDr (E2/E2-wide)
+# ---------------------------------------------------------------- VinDr (E2)
 class ManifestVinDataset(VinDataset):
     """Author VinDataset preprocessing, ID list from a frozen manifest.
 

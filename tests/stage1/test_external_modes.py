@@ -1,7 +1,7 @@
-"""Stage-1 (A) checks for the added external rows (E2, E2-wide, E4). Synthetic only.
+"""Stage-1 (A) checks for the added external rows (E2, E4). Synthetic only.
 
 Pins: manifest hash verification, ID order, the author's 0.5 threshold and
-probability averaging, the E2-wide sensitivity block, and the CheXlocalize loader.
+probability averaging, the E2 label_any sensitivity block, and the CheXlocalize loader.
 """
 import hashlib
 import json

@@ -114,8 +114,9 @@ def fetch_results_per_resolution(
             ptx_ds.image_ids
         )
     elif validation_mode == "vindr_test":
-        # E2 (added row): official VinDr-CXR test split; IDs/labels from the frozen
-        # manifest produced on B. Author VinDataset preprocessing is reused as-is.
+        # E2 official test subset (3,000 images, added row): official VinDr-CXR test
+        # split; IDs/labels from the frozen manifest produced on B. Author VinDataset
+        # preprocessing is reused as-is.
         frame = load_manifest("vindr_test.csv")
         dataset = _temp_manifest_dataset(
             frame,
@@ -131,10 +132,12 @@ def fetch_results_per_resolution(
         sources = ["vindr_test"] * len(ids)
         expected = [int(dataset.labels[i]) for i in ids]
     elif validation_mode == "vindr_wide":
-        # E2-wide (added row): all 18,000 published VinDr images; train and test DICOMs
-        # live in different roots. Main label = majority (>=2/3 readers) on the train
-        # part, consensus on the test part; `label_any` = >=1/3 readers (author's E5
-        # positive rule) is reported as a sensitivity analysis from the SAME scores.
+        # E2 (added row): all 18,000 published VinDr images (official test 3,000 with
+        # 5-radiologist consensus + train 15,000 with 3 independent readers, no
+        # consensus); train and test DICOMs live in different roots. Main label =
+        # majority (>=2/3 readers) on the train part, consensus on the test part;
+        # `label_any` = >=1/3 readers (author's E5 positive rule) is reported as a
+        # sensitivity analysis from the SAME scores.
         frame = load_manifest("vindr_wide.csv")
         if "label_any" not in frame.columns or "split" not in frame.columns:
             raise RuntimeError("vindr_wide.csv must hold split and label_any columns")
@@ -213,7 +216,7 @@ def fetch_results_per_resolution(
             "Prediction order mismatch: dataset-order labels differ from eval labels"
         )
     if label_any is not None:
-        # E2-wide sensitivity analysis: the SAME fold-averaged scores, second label
+        # E2 sensitivity analysis: the SAME fold-averaged scores, second label
         # rule (>=1/3 readers). No threshold, no re-run, no separate model.
         label_any_array = np.asarray(label_any).astype(int)
         if len(np.unique(label_any_array)) < 2:

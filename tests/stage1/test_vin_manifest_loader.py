@@ -1,4 +1,4 @@
-"""The E2/E2-wide thin loader must reproduce the author VinDataset item exactly."""
+"""The E2 thin loader must reproduce the author VinDataset item exactly."""
 import numpy as np
 import pandas as pd
 import torch
