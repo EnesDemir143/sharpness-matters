@@ -49,25 +49,30 @@ HOME = Path(__file__).resolve().parent.parent
 logger.debug(f"Output Root: {HOME}")
 
 
-def _write_split_csv(frame: pd.DataFrame, key: str) -> str:
-    """Write a per-split `image_id,label` view of a frozen manifest to a temp file.
+def _write_split_csv(frame: pd.DataFrame, key: str, columns=("image_id", "label")) -> str:
+    """Write a per-split view (default `image_id,label`) of a frozen manifest to a temp file.
 
-    The loaders read `image_id,label` only; the frozen manifest stays untouched and is
-    hashed before use, so this is a read-only view, not a new manifest.
+    The VinDr loaders read `image_id,label` only; the CheXlocalize loader also needs
+    `path` (and `split`). The frozen manifest stays untouched and is hashed before use,
+    so this is a read-only view, not a new manifest.
     """
     directory = tempfile.mkdtemp(prefix=f"stage1_{key}_")
     path = os.path.join(directory, f"{key}.csv")
-    frame[["image_id", "label"]].to_csv(path, index=False)
+    # Keep the requested columns the manifest actually has (image_id,label are always
+    # present; the loader itself rejects a manifest missing a column it needs).
+    frame[[c for c in columns if c in frame.columns]].to_csv(path, index=False)
     return path
 
 
-def _temp_manifest_dataset(frame: pd.DataFrame, key: str, factory) -> Dataset:
-    """Build a dataset from a temporary `image_id,label` view, then remove the view.
+def _temp_manifest_dataset(
+    frame: pd.DataFrame, key: str, factory, columns=("image_id", "label")
+) -> Dataset:
+    """Build a dataset from a temporary manifest view, then remove the view.
 
     Loaders read their manifest only in `__init__`, so the temporary file is not
     needed afterwards; the frozen manifest itself stays untouched.
     """
-    path = _write_split_csv(frame, key)
+    path = _write_split_csv(frame, key, columns)
     try:
         return factory(path)
     finally:
@@ -186,6 +191,7 @@ def fetch_results_per_resolution(
             frame,
             "chexlocalize_cls",
             lambda path: CheXlocalizeEvalDataset(manifest_csv=path, img_size=img_size),
+            columns=("image_id", "split", "path", "label"),
         )
         ids = list(dataset.image_ids)
         sources = [f"chexlocalize_{dataset.splits[i]}" for i in ids]

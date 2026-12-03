@@ -84,8 +84,12 @@ def run_experiment(
         Dict[str, Union[str, float]]: Dictionary containing evaluation metrics (IoU, precision, coverage, etc.)
     """
     # For chunked prediction, use a DataLoader with batch_size=1.
+    # num_workers=0: on Windows (spawn) the SIIM dataset, which holds every
+    # full-resolution mask in memory, cannot be pickled to worker processes
+    # (OSError: [Errno 22]). shuffle=False and no random transform, so the
+    # batches are identical to the author's num_workers=8.
     pred_loader = DataLoader(
-        dataset, batch_size=4, shuffle=False, num_workers=8, pin_memory=True
+        dataset, batch_size=4, shuffle=False, num_workers=0, pin_memory=True
     )
     # Create a temporary cache directory for chunk predictions.
     cache_dir = f"{HOME}/output/chunk_predictions_{model_name}_{img_size}"
@@ -129,6 +133,7 @@ def run_experiment(
         validation_mode="holdout",
         threshold=threshold,
         chunk_size=chunk_size,
+        num_workers=0,  # same Windows pickling limit as pred_loader above
     )
     # Summarize the evaluation metrics
     complete_miss = sum(1 for v in iou.values() if v == 0)

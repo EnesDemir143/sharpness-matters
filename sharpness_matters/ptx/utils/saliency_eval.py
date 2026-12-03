@@ -235,6 +235,7 @@ def compute_scores_chunked(
     validation_mode: str = "holdout",
     threshold: float = 0.5,
     chunk_size: int = 5,
+    num_workers: int = 8,
 ) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
     """
     Load ensemble predictions from disk in chunks, compute evaluation metrics, and save segmentation visualizations.
@@ -274,7 +275,7 @@ def compute_scores_chunked(
         val_dataset,
         batch_size=chunk_size,
         shuffle=False,
-        num_workers=8,
+        num_workers=num_workers,
         pin_memory=True,
         collate_fn=collate_fn,
     )
