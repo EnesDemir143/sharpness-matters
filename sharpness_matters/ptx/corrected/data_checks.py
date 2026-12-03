@@ -33,14 +33,20 @@ difference found on real files is meaningful stays a human decision (OPEN).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import platform
+import re
+import tempfile
+import unicodedata
 import warnings
 from collections import Counter
 from datetime import date, datetime, timezone
+from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import click
 import nibabel as nib
@@ -52,7 +58,7 @@ from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 
 from sharpness_matters.config.load_config import cfg
-from sharpness_matters.ptx.corrected.frozen import repo_root
+from sharpness_matters.ptx.corrected.frozen import repo_root, sha256_file
 
 # --------------------------------------------------------------------------- paths
 
@@ -1407,6 +1413,1078 @@ def check_empty_gt_masks(
     )
 
 
+# ------------------------------------------- per-cohort audit record (P 4.7 / M 15.18)
+
+# Protocol Section 4.7 ("Veri denetimi kaydı") and metric document Section 15.18
+# ("Kayıt içeriği (kohort başına bir kayıt)") require one versioned audit record per
+# cohort, written before any test prediction:
+#   identity source; image/patient counts; label counts; duplicate and cross-split
+#   overlap results; missing fields; the manifest hash used. M 15.18 fixes the field
+#   table (identity, counts, development<->E1 overlap, image copy, pretraining
+#   overlap, per-check result, provenance) and says a result is recorded only from a
+#   check that was actually run: "no overlap" is never written for a check that did
+#   not run. Patient identity, image copy and pretraining overlap are labelled
+#   separately; without a patient identifier no patient-level check may be claimed.
+# M 17 leaves the artifact file name/location open ("Örtüşme kontrolü çıktısı:
+# karar verildi; burada yalnız dosya adı ve konumu kararlaştırılır"), so the file
+# name below is *provisional until M 17 is fixed*.
+#
+# The manifest-derived counts are computed once here; every dataset-level outcome is
+# taken from the existing checks above (passed in through ``source_checks``,
+# ``image_copy`` and ``pretraining_overlap``) and is never re-run or re-inferred.
+
+AUDIT_RECORD_VERSION = 1
+AUDIT_RESULT_NONE = "örtüşme yok"
+AUDIT_RESULT_FOUND = "örtüşme bulundu"
+AUDIT_RESULT_UNVERIFIED = "doğrulanamadı"
+AUDIT_RESULT_STATES: Tuple[str, ...] = (
+    AUDIT_RESULT_NONE,
+    AUDIT_RESULT_FOUND,
+    AUDIT_RESULT_UNVERIFIED,
+)
+AUDIT_FILE_PREFIX = "cohort_audit"
+AUDIT_FILE_NAME_NOTE = (
+    "provisional until M 17 is fixed; M 15.18 keeps the record next to the "
+    "reproducible files and requires a new dated record (never replacement) when "
+    "the result changes"
+)
+# Turkish letters have no ASCII compatibility decomposition (notably dotless i).
+_TURKISH_FOLD = str.maketrans(
+    {"ç": "c", "Ç": "C", "ğ": "g", "Ğ": "G", "ı": "i", "İ": "I",
+     "ö": "o", "Ö": "O", "ş": "s", "Ş": "S", "ü": "u", "Ü": "U"}
+)
+
+
+def _audit_id(value: Any) -> str:
+    """Canonical comparison form of one identifier.
+
+    A CSV read with ``pd.read_csv`` turns an integer ID column with one missing
+    value into float64, so ``12`` becomes ``12.0`` and the same patient stops
+    matching the peer list. Integral numeric values are therefore rendered as
+    integers; string values are kept verbatim so zero-padded IDs (``0012``) never
+    collapse onto ``12``. Authoritative reads still use ``frozen``'s ``*_id``
+    string dtypes (or ``dtype=str``); this only removes numeric-dtype flips.
+    """
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)) and math.isfinite(float(value)):
+        if float(value).is_integer():
+            return str(int(value))
+        return str(float(value))
+    return str(value)
+
+
+def _audit_result(
+    n: Optional[int] = None,
+    ids: Optional[Iterable[Any]] = None,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """One M 15.18 check result: none / found(n) / unverified + reason.
+
+    ``reason`` wins and yields ``doğrulanamadı``; a check that did not run is never
+    reported as "no overlap" (M 15.18 implementation rule).
+    """
+    if reason is not None:
+        return {"status": AUDIT_RESULT_UNVERIFIED, "reason": str(reason)}
+    count = 0 if n is None else int(n)
+    result: Dict[str, Any] = {
+        "status": AUDIT_RESULT_NONE if count == 0 else AUDIT_RESULT_FOUND,
+        "n": count,
+    }
+    if ids is not None:
+        result["ids"] = sorted({_audit_id(item) for item in ids})
+    return result
+
+
+def _audit_supplied(
+    value: Optional[Mapping[str, Any]], label: str, source: str
+) -> Dict[str, Any]:
+    """Validate a result produced by an existing check; never invent one here."""
+    if value is None:
+        return _audit_result(
+            reason=f"{label} was not supplied to this record builder ({source}); "
+            "M 15.18 forbids writing 'no overlap' for a check that did not run"
+        )
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{label} must be a mapping with a 'status' key")
+    result = dict(value)
+    status = result.get("status")
+    if status not in AUDIT_RESULT_STATES:
+        raise ValueError(
+            f"{label} status {status!r} is not one of {AUDIT_RESULT_STATES}"
+        )
+    if status == AUDIT_RESULT_UNVERIFIED and not result.get("reason"):
+        raise ValueError(f"{label} is unverified but carries no reason (M 15.18)")
+    if status == AUDIT_RESULT_FOUND:
+        try:
+            int(result["n"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(
+                f"{label} reports an overlap but carries no integer 'n' (M 15.18)"
+            ) from None
+    if status == AUDIT_RESULT_NONE and result.get("n") not in (None, 0):
+        raise ValueError(
+            f"{label} reports no overlap but carries n={result.get('n')!r}"
+        )
+    return _jsonable(result)
+
+
+def _cohort_slug(name: str) -> str:
+    """ASCII file-name stem for a cohort label (``E4-sınıflandırma`` -> e4-siniflandirma)."""
+    text = str(name).translate(_TURKISH_FOLD)
+    text = unicodedata.normalize("NFKD", text)
+    text = text.encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-").lower()
+    return slug or "cohort"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` via a same-directory temp file and ``os.replace``."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=str(path.parent),
+        prefix=path.name + ".",
+        suffix=".tmp",
+        delete=False,
+    )
+    temp_path = Path(handle.name)
+    try:
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temp_path), str(path))
+    except BaseException:
+        if temp_path.exists():
+            temp_path.unlink()
+        raise
+
+
+AUDIT_SPEC_VERSION = 1
+AUDIT_DEFAULT_DIR = "reports/cohort_audit"
+AUDIT_EVIDENCE_KEYS: Tuple[str, ...] = (
+    "image_copy",
+    "pretraining_overlap",
+    "source_checks",
+    "patient_overlap_with",
+    "patient_overlap_cohort",
+    "patient_overlap_complete",
+)
+_AUDIT_SPEC_KEYS: Tuple[str, ...] = (
+    "version",
+    "as_of",
+    "code_commit",
+    "out_dir",
+    "cohorts",
+)
+_AUDIT_COHORT_SPEC_KEYS: Tuple[str, ...] = (
+    "cohort",
+    "manifest",
+    "manifest_sha256",
+    "image_id_column",
+    "label_column",
+    "patient_id_column",
+    "split_column",
+    "id_source",
+    "evidence",
+)
+
+
+def _resolve_out_dir(out_dir: Any) -> Path:
+    """Absolute output directory; relative paths resolve against the repo root."""
+    path = Path(out_dir)
+    return path if path.is_absolute() else repo_root() / path
+
+
+def _resolve_input_path(value: Any, base_dir: Path) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else Path(base_dir) / path
+
+
+def _sidecar_sha(path: Path) -> Optional[str]:
+    """First token of ``<path>.sha256`` when that sidecar exists, else ``None``."""
+    sidecar = Path(str(path) + ".sha256")
+    if not sidecar.is_file():
+        return None
+    parts = sidecar.read_text(encoding="utf-8").split()
+    return parts[0] if parts else None
+
+
+def verify_manifest_hash(
+    path: Any, expected_sha256: Optional[str] = None, *, sidecar: bool = True
+) -> Dict[str, Any]:
+    """Hash the manifest *file bytes* and compare with a trusted expected digest.
+
+    The digest is always ``sha256(file bytes)`` — never a digest of logical IDs or
+    of a re-serialized frame. ``expected_sha256`` wins; otherwise (``sidecar=True``)
+    the sibling ``<path>.sha256`` is used. A mismatch is reported as
+    ``verified=False`` (callers that gate on it must refuse); only a missing file
+    raises. When no expected digest is available the computed digest is returned with
+    ``verified=False`` and a ``reason`` so the record can still bind the bytes.
+    """
+    manifest_path = Path(path)
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"manifest to hash does not exist: {manifest_path}")
+    actual = sha256_file(manifest_path)
+    expected: Optional[str] = expected_sha256
+    source: Optional[str] = "argument" if expected is not None else None
+    if expected is None and sidecar:
+        expected = _sidecar_sha(manifest_path)
+        source = "sidecar" if expected is not None else None
+    result: Dict[str, Any] = {
+        "path": str(manifest_path),
+        "sha256": actual,
+        "expected_sha256": expected,
+        "source": source,
+        "verified": expected is not None
+        and str(expected).strip().lower() == actual.lower(),
+    }
+    if expected is not None and not result["verified"]:
+        result["reason"] = (
+            f"manifest hash mismatch for {manifest_path}: expected {expected}, "
+            f"file is {actual}"
+        )
+    elif expected is None:
+        result["reason"] = (
+            "no expected manifest hash supplied and no .sha256 sidecar; the "
+            "computed sha256 is recorded but not verified"
+        )
+    return result
+
+
+def read_cohort_manifest_with_digest(path: Any) -> Tuple[pd.DataFrame, str]:
+    """Parse a manifest and hash the *same* byte snapshot (no re-serialize window).
+
+    ID columns (``id``/``*_id``) are read as strings, matching ``frozen``'s
+    convention so zero-padded identifiers never collapse onto integers.
+    """
+    manifest_path = Path(path)
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"manifest does not exist: {manifest_path}")
+    data = manifest_path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    header = pd.read_csv(BytesIO(data), nrows=0)
+    dtypes = {
+        column: str
+        for column in header.columns
+        if column == "id" or column.endswith("_id")
+    }
+    frame = pd.read_csv(BytesIO(data), dtype=dtypes)
+    return frame, digest
+
+
+def read_cohort_manifest(path: Any) -> pd.DataFrame:
+    """Read a cohort manifest with string ID columns (no digest returned)."""
+    return read_cohort_manifest_with_digest(path)[0]
+
+
+def read_patient_ids(path: Any, *, column: str = "patient_id") -> List[Any]:
+    """Patient IDs from a CSV/TSV column or a one-ID-per-line text file."""
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError(f"patient ID source does not exist: {source}")
+    if source.suffix.lower() in (".csv", ".tsv"):
+        separator = "\t" if source.suffix.lower() == ".tsv" else ","
+        frame = pd.read_csv(source, sep=separator)
+        frame.columns = [str(name).strip() for name in frame.columns]
+        if column not in frame.columns:
+            raise KeyError(
+                f"patient ID source {source} has no {column!r} column; "
+                f"columns: {list(frame.columns)}"
+            )
+        return frame[column].dropna().tolist()
+    return [
+        line.strip()
+        for line in source.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def find_cohort_audit_records(
+    cohort: str, audit_dir: Any = AUDIT_DEFAULT_DIR
+) -> List[Path]:
+    """Existing provisional audit records for ``cohort``, oldest first."""
+    out_dir = _resolve_out_dir(audit_dir)
+    pattern = f"{AUDIT_FILE_PREFIX}_{_cohort_slug(cohort)}_*.json"
+    return sorted(out_dir.glob(pattern))
+
+
+def load_cohort_audit_record(path: Any) -> Dict[str, Any]:
+    """Load and structurally validate one previously written audit record."""
+    record_path = Path(path)
+    if not record_path.is_file():
+        raise FileNotFoundError(f"audit record does not exist: {record_path}")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or "cohort" not in record or "manifest" not in record:
+        raise ValueError(
+            f"audit record {record_path} is not a cohort audit record "
+            "(missing 'cohort' or 'manifest')"
+        )
+    version = record.get("record_version")
+    if version != AUDIT_RECORD_VERSION:
+        raise ValueError(
+            f"audit record {record_path} has record_version {version!r}; "
+            f"this reader expects {AUDIT_RECORD_VERSION}"
+        )
+    if not isinstance(record.get("manifest"), Mapping):
+        raise ValueError(
+            f"audit record {record_path} has no 'manifest' mapping"
+        )
+    return record
+
+
+def cohort_audit_record(
+    cohort: str,
+    manifest: pd.DataFrame,
+    *,
+    manifest_path: Optional[Any] = None,
+    expected_manifest_sha256: Optional[str] = None,
+    manifest_hash: Optional[Mapping[str, Any]] = None,
+    image_id_column: str = "image_id",
+    label_column: str = "label",
+    patient_id_column: str = "patient_id",
+    split_column: str = "fold",
+    id_source: Optional[str] = None,
+    patient_overlap_with: Optional[Iterable[Any]] = None,
+    patient_overlap_cohort: Optional[str] = None,
+    patient_overlap_complete: bool = True,
+    image_copy: Optional[Mapping[str, Any]] = None,
+    pretraining_overlap: Optional[Mapping[str, Any]] = None,
+    source_checks: Sequence[Mapping[str, Any]] = (),
+    code_commit: Optional[str] = None,
+    as_of: Optional[str] = None,
+) -> Dict[str, Any]:
+    """One cohort's audit record (protocol 4.7, metric document 15.18) — pure.
+
+    Required content follows P 4.7 ("kimlik kaynağı, görüntü/hasta sayıları, tekrar
+    ve ayrımlar arası örtüşme sonuçları, eksik alanlar ve kullanılan manifest
+    hash'i") and the M 15.18 table:
+
+    * ``cohort`` — cohort label (Geliştirme, E1, E2, E3, E4-classification, E4-XAI).
+    * ``identity`` — patient identifier present/absent, the field it came from and
+      (when absent) that the image = patient assumption applies. Identifiers are
+      compared through :func:`_audit_id`, so an integral numeric dtype read as
+      float (``12.0`` from a CSV with a missing value) still matches ``"12"``;
+      string IDs are never reinterpreted, so zero-padded IDs stay distinct.
+      ``patient_id_complete``/``patient_id_missing_rows`` expose partial coverage:
+      a patient-level check over a partial identifier is never reported as
+      ``örtüşme yok`` unless a concrete shared ID was actually found.
+    * ``counts`` — rows, unique images, unique patients, max images per patient,
+      label counts (positive/negative/missing/other) and split counts.
+    * ``checks`` — ``duplicate_image_ids`` and ``cross_split_patient_overlap`` are
+      computed from the manifest; ``dev_e1_patient_overlap`` only when
+      ``patient_overlap_with`` is given (M 15.18: only the development and E1
+      records carry it); ``image_copy`` and ``pretraining_overlap`` are the results
+      of their own existing checks, supplied by the caller. When the identifier or
+      the counterpart scope is only partially known, an empty intersection is
+      ``doğrulanamadı``; a non-empty intersection stays ``örtüşme bulundu``.
+    * ``missing`` — absent manifest columns and rows with a missing ID/label/split.
+    * ``manifest`` — path and SHA-256 of the manifest *file bytes*
+      (``frozen.sha256_file``, the same hash used by every other manifest binding
+      in this package), plus the expected digest and whether it was verified.
+      ``manifest_hash`` (a :func:`verify_manifest_hash` result) is embedded as-is;
+      otherwise ``expected_manifest_sha256`` is checked and a mismatch raises.
+    * ``provenance`` — date, code commit, script.
+    * ``source_checks`` — the existing ``data_checks`` records used for this cohort,
+      embedded (id/status/code/data) instead of being re-run.
+
+    Nothing is asserted for a check that was not run: absent evidence yields
+    ``doğrulanamadı`` with a reason, never ``örtüşme yok``. Pixel-level image-copy
+    and pretraining-overlap evidence is *not* recomputed here; it must come from the
+    checks that own it.
+
+    The record file name/location is not fixed yet (M 17); see
+    :func:`write_cohort_audit_records` for the provisional choice.
+    """
+    if not isinstance(manifest, pd.DataFrame):
+        raise TypeError("manifest must be a pandas DataFrame")
+    columns = list(manifest.columns)
+    if image_id_column not in columns:
+        raise KeyError(
+            f"audit record for {cohort!r} needs the image ID column "
+            f"{image_id_column!r}; manifest has {columns}"
+        )
+
+    rows = int(len(manifest))
+    image_values = manifest[image_id_column]
+    image_ids = image_values.dropna().map(_audit_id)
+    images = int(image_ids.nunique())
+    missing_image_ids = int(image_values.isna().sum())
+    image_counts = image_ids.value_counts()
+    duplicate_ids = sorted(
+        str(value) for value in image_counts[image_counts > 1].index
+    )
+
+    missing_patients = (
+        int(manifest[patient_id_column].isna().sum())
+        if patient_id_column in columns
+        else 0
+    )
+    patient_present = patient_id_column in columns and bool(
+        manifest[patient_id_column].notna().any()
+    )
+    patient_complete = patient_present and missing_patients == 0
+    patients: Optional[int] = None
+    max_images_per_patient: Optional[int] = None
+    if patient_present:
+        paired = manifest[[image_id_column, patient_id_column]].dropna()
+        if len(paired):
+            per_patient = paired.assign(
+                _image=paired[image_id_column].map(_audit_id),
+                _patient=paired[patient_id_column].map(_audit_id),
+            ).groupby("_patient")["_image"].nunique()
+            patients = int(per_patient.size)
+            max_images_per_patient = int(per_patient.max())
+
+    labels: Optional[Dict[str, int]] = None
+    missing_labels = 0
+    if label_column in columns:
+        raw = manifest[label_column]
+        missing_mask = raw.isna()
+        missing_labels = int(missing_mask.sum())
+        try:
+            numeric = pd.to_numeric(raw, errors="coerce")
+        except (TypeError, ValueError):
+            numeric = pd.Series(float("nan"), index=raw.index)
+        positive = int((numeric == 1).sum())
+        negative = int((numeric == 0).sum())
+        other = int(((~missing_mask) & ~numeric.isin([0, 1])).sum())
+        labels = {
+            "positive": positive,
+            "negative": negative,
+            "missing": missing_labels,
+            "other": other,
+        }
+
+    splits: Optional[Dict[str, int]] = None
+    missing_splits = 0
+    if split_column in columns:
+        raw_split = manifest[split_column]
+        missing_splits = int(raw_split.isna().sum())
+        splits = {
+            _audit_id(value): int(count)
+            for value, count in raw_split.value_counts(dropna=True).items()
+        }
+        if missing_splits:
+            splits["<missing>"] = missing_splits
+
+    missing_fields = [
+        column
+        for column in (patient_id_column, label_column, split_column)
+        if column not in columns
+    ]
+
+    if not patient_present:
+        cross_split = _audit_result(
+            reason=f"patient identifier column {patient_id_column!r} is absent or "
+            "empty; M 15.18: no patient-level check may be claimed"
+        )
+    elif splits is None:
+        cross_split = _audit_result(
+            reason=f"split column {split_column!r} is absent; cross-split overlap "
+            "cannot be computed"
+        )
+    else:
+        paired = manifest[[patient_id_column, split_column]].dropna()
+        distinct_splits = paired.assign(
+            _patient=paired[patient_id_column].map(_audit_id)
+        ).groupby("_patient")[split_column].nunique()
+        cross_split_ids = sorted(
+            patient for patient, count in distinct_splits.items() if int(count) > 1
+        )
+        if cross_split_ids:
+            # A concrete shared patient ID is positive evidence even when other
+            # rows lack an identifier; never downgrade it to "unverified".
+            cross_split = _audit_result(
+                n=len(cross_split_ids), ids=cross_split_ids
+            )
+        elif missing_patients > 0:
+            cross_split = _audit_result(
+                reason=f"{missing_patients} manifest row(s) have no "
+                f"{patient_id_column!r}; a clean cross-split result cannot be "
+                "claimed from a partial patient identity"
+            )
+        elif missing_splits > 0:
+            cross_split = _audit_result(
+                reason=f"{missing_splits} manifest row(s) have no "
+                f"{split_column!r}; a clean cross-split result cannot be claimed"
+            )
+        else:
+            cross_split = _audit_result(n=0, ids=[])
+
+    checks: Dict[str, Any] = {
+        "duplicate_image_ids": _audit_result(
+            n=len(duplicate_ids), ids=duplicate_ids
+        ),
+        "cross_split_patient_overlap": cross_split,
+        "image_copy": _audit_supplied(
+            image_copy, "image copy check", "pixel/ID-level duplicate audit"
+        ),
+        "pretraining_overlap": _audit_supplied(
+            pretraining_overlap,
+            "pretraining overlap check",
+            "pretraining-source record",
+        ),
+    }
+
+    if patient_overlap_with is not None:
+        if not patient_present:
+            checks["dev_e1_patient_overlap"] = _audit_result(
+                reason=f"patient identifier column {patient_id_column!r} is absent "
+                "or empty; the development<->E1 overlap cannot be checked"
+            )
+        else:
+            own = {_audit_id(item) for item in manifest[patient_id_column].dropna()}
+            other = {_audit_id(item) for item in patient_overlap_with}
+            shared = sorted(own & other)
+            if shared:
+                overlap_result = _audit_result(n=len(shared), ids=shared)
+            elif missing_patients > 0:
+                overlap_result = _audit_result(
+                    reason=f"{missing_patients} manifest row(s) have no "
+                    f"{patient_id_column!r}; a clean development<->E1 overlap "
+                    "cannot be claimed from a partial patient identity"
+                )
+            elif not patient_overlap_complete:
+                overlap_result = _audit_result(
+                    reason="the counterpart cohort's patient scope was declared "
+                    "incomplete (patient_overlap_complete=False); a clean overlap "
+                    "cannot be claimed"
+                )
+            else:
+                overlap_result = _audit_result(n=0, ids=[])
+            if patient_overlap_cohort is not None:
+                overlap_result["cohort"] = str(patient_overlap_cohort)
+            checks["dev_e1_patient_overlap"] = overlap_result
+
+    manifest_info: Dict[str, Any] = {
+        "path": str(manifest_path) if manifest_path is not None else None,
+        "sha256": None,
+        "hash_kind": "sha256(file bytes)",
+        "expected_sha256": None,
+        "hash_source": None,
+        "verified": False,
+        "file_name_note": AUDIT_FILE_NAME_NOTE,
+    }
+    if manifest_hash is not None:
+        info = dict(manifest_hash)
+        if info.get("path") is not None:
+            manifest_info["path"] = str(info["path"])
+        manifest_info["sha256"] = info.get("sha256")
+        manifest_info["expected_sha256"] = info.get("expected_sha256")
+        manifest_info["hash_source"] = info.get("source")
+        manifest_info["verified"] = bool(info.get("verified"))
+        if info.get("reason") is not None:
+            manifest_info["reason"] = str(info["reason"])
+    elif manifest_path is not None:
+        path = Path(manifest_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"manifest to hash does not exist: {path}")
+        actual = sha256_file(path)
+        manifest_info["sha256"] = actual
+        if expected_manifest_sha256 is not None:
+            expected = str(expected_manifest_sha256).strip().lower()
+            if expected != actual.lower():
+                raise ValueError(
+                    f"manifest hash mismatch for {path}: expected {expected}, "
+                    f"file is {actual}"
+                )
+            manifest_info["expected_sha256"] = expected
+            manifest_info["hash_source"] = "argument"
+            manifest_info["verified"] = True
+        else:
+            manifest_info["reason"] = (
+                "no expected manifest hash supplied; the computed sha256 is "
+                "recorded but not verified"
+            )
+
+    record: Dict[str, Any] = {
+        "record_version": AUDIT_RECORD_VERSION,
+        "cohort": str(cohort),
+        "identity": {
+            "patient_id_present": patient_present,
+            "patient_id_complete": patient_complete,
+            "patient_id_missing_rows": missing_patients,
+            "source": id_source
+            if id_source is not None
+            else (f"manifest column {patient_id_column!r}" if patient_present else None),
+            "column": patient_id_column,
+            # M 15.18: without a patient identifier no patient-level check is
+            # claimed, and the image = patient assumption is stated in reporting.
+            "image_equals_patient_assumption": not patient_present,
+        },
+        "counts": {
+            "rows": rows,
+            "images": images,
+            "patients": patients,
+            "max_images_per_patient": max_images_per_patient,
+            "labels": labels,
+            "splits": splits,
+        },
+        "checks": checks,
+        "missing": {
+            "fields": missing_fields,
+            "rows_without_image_id": missing_image_ids,
+            "rows_without_patient_id": missing_patients,
+            "rows_without_label": missing_labels,
+            "rows_without_split": missing_splits,
+        },
+        "manifest": manifest_info,
+        "provenance": {
+            "date": as_of or date.today().isoformat(),
+            "code_commit": code_commit,
+            "script": "sharpness_matters/ptx/corrected/data_checks.py",
+        },
+        "source_checks": [
+            {
+                key: _jsonable(check[key])
+                for key in ("id", "status", "code", "data")
+                if key in check
+            }
+            for check in source_checks
+        ],
+        "result_vocabulary": list(AUDIT_RESULT_STATES),
+    }
+    return _jsonable(record)
+
+
+def write_cohort_audit_records(
+    records: Sequence[Mapping[str, Any]],
+    out_dir: Any,
+    *,
+    as_of: Optional[str] = None,
+    code_commit: Optional[str] = None,
+) -> List[Path]:
+    """Write one JSON audit record per cohort, atomically and with sorted keys.
+
+    Provisional location (M 17 leaves it open): ``<out_dir>/cohort_audit_<cohort>_
+    <date>.json``. ``as_of`` fills a missing/provenance date and is used in the file
+    name; ``code_commit`` fills a missing commit. Records are written with sorted
+    keys and a trailing newline through a same-directory temp file + ``os.replace``
+    (never a partially written JSON). Per M 15.18 an existing record is never
+    replaced by a different result: that needs a new date/commit entry, so a
+    mismatch raises instead of overwriting.
+    """
+    out_path = Path(out_dir)
+    written: List[Path] = []
+    for record in records:
+        if "cohort" not in record:
+            raise KeyError("every audit record needs a 'cohort' key")
+        payload = json.loads(json.dumps(_jsonable(record), ensure_ascii=False))
+        provenance = payload.setdefault("provenance", {})
+        record_date = as_of or provenance.get("date") or date.today().isoformat()
+        provenance["date"] = record_date
+        if code_commit is not None:
+            provenance["code_commit"] = code_commit
+        path = out_path / (
+            f"{AUDIT_FILE_PREFIX}_{_cohort_slug(payload['cohort'])}_{record_date}.json"
+        )
+        text = (
+            json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+        )
+        if path.exists():
+            existing = path.read_text(encoding="utf-8")
+            if existing != text:
+                raise RuntimeError(
+                    f"audit record {path} already exists with a different result; "
+                    "M 15.18 requires a new dated/commit record instead of replacing "
+                    "the old one"
+                )
+            written.append(path)
+            continue
+        _atomic_write_text(path, text)
+        written.append(path)
+    return written
+
+
+def _resolve_patient_overlap(
+    value: Any, base_dir: Optional[Path] = None
+) -> Optional[List[Any]]:
+    """Normalize a patient-overlap input to a list of IDs.
+
+    Accepts an inline sequence, a CSV/TSV/text path, or ``{"path": ..., "column":
+    ...}``. A bare string/``Path`` is treated as a path (inline single IDs must be
+    wrapped in a list) so a missing file cannot silently become a one-element cohort.
+    Relative paths resolve against ``base_dir`` (the spec file's directory).
+    """
+    if value is None:
+        return None
+    root = Path(base_dir) if base_dir is not None else repo_root()
+    if isinstance(value, Mapping):
+        unknown = set(value) - {"path", "column"}
+        if unknown:
+            raise ValueError(f"unknown patient_overlap_with keys: {sorted(unknown)}")
+        if "path" not in value:
+            raise ValueError("patient_overlap_with mapping needs a 'path'")
+        return read_patient_ids(
+            _resolve_input_path(value["path"], root),
+            column=str(value.get("column", "patient_id")),
+        )
+    if isinstance(value, (str, Path)):
+        return read_patient_ids(_resolve_input_path(value, root))
+    return list(value)
+
+
+def _cohort_record_from_spec(
+    entry: Mapping[str, Any],
+    base_dir: Path,
+    *,
+    as_of: str,
+    code_commit: Optional[str],
+) -> Dict[str, Any]:
+    """Build one audit record from a spec entry, hashing the bytes it parsed."""
+    if not isinstance(entry, Mapping):
+        raise TypeError("every CohortSpec must be a mapping")
+    unknown = set(entry) - set(_AUDIT_COHORT_SPEC_KEYS)
+    if unknown:
+        raise ValueError(f"unknown cohort spec keys: {sorted(unknown)}")
+    for required in ("cohort", "manifest"):
+        if required not in entry:
+            raise KeyError(f"cohort spec needs {required!r}")
+
+    manifest_path = _resolve_input_path(entry["manifest"], base_dir)
+    frame, digest = read_cohort_manifest_with_digest(manifest_path)
+    expected = entry.get("manifest_sha256")
+    source = "argument" if expected is not None else None
+    if expected is None:
+        expected = _sidecar_sha(manifest_path)
+        source = "sidecar" if expected is not None else None
+    if expected is not None and str(expected).strip().lower() != digest.lower():
+        raise ValueError(
+            f"manifest hash mismatch for {manifest_path}: expected {expected}, "
+            f"file is {digest}"
+        )
+    manifest_hash: Dict[str, Any] = {
+        "path": str(manifest_path),
+        "sha256": digest,
+        "expected_sha256": expected,
+        "source": source,
+        "verified": expected is not None,
+    }
+    if expected is None:
+        manifest_hash["reason"] = (
+            "no expected manifest hash supplied and no .sha256 sidecar; the "
+            "computed sha256 is recorded but not verified"
+        )
+
+    evidence = entry.get("evidence") or {}
+    if not isinstance(evidence, Mapping):
+        raise TypeError("cohort spec 'evidence' must be a mapping")
+    unknown_evidence = set(evidence) - set(AUDIT_EVIDENCE_KEYS)
+    if unknown_evidence:
+        raise ValueError(f"unknown evidence keys: {sorted(unknown_evidence)}")
+    evidence = dict(evidence)
+    for key in ("source_checks", "patient_overlap_complete"):
+        if evidence.get(key) is None:
+            evidence.pop(key, None)
+    if "patient_overlap_with" in evidence:
+        evidence["patient_overlap_with"] = _resolve_patient_overlap(
+            evidence["patient_overlap_with"], base_dir
+        )
+
+    return cohort_audit_record(
+        entry["cohort"],
+        frame,
+        manifest_path=manifest_path,
+        manifest_hash=manifest_hash,
+        image_id_column=str(entry.get("image_id_column", "image_id")),
+        label_column=str(entry.get("label_column", "label")),
+        patient_id_column=str(entry.get("patient_id_column", "patient_id")),
+        split_column=str(entry.get("split_column", "fold")),
+        id_source=entry.get("id_source"),
+        as_of=as_of,
+        code_commit=code_commit,
+        **evidence,
+    )
+
+
+def _unverified_checks(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    unverified: List[Dict[str, Any]] = []
+    for record in records:
+        for name, check in (record.get("checks") or {}).items():
+            if (
+                isinstance(check, Mapping)
+                and check.get("status") == AUDIT_RESULT_UNVERIFIED
+            ):
+                unverified.append(
+                    {
+                        "cohort": record.get("cohort"),
+                        "check": name,
+                        "reason": check.get("reason"),
+                    }
+                )
+    return unverified
+
+
+def run_cohort_audit(
+    spec: Any,
+    out_dir: Any = None,
+    *,
+    as_of: Optional[str] = None,
+    code_commit: Optional[str] = None,
+    write: bool = True,
+) -> Dict[str, Any]:
+    """Build (and by default write) one audit record per cohort from a spec.
+
+    ``spec`` is a mapping or a JSON path:
+
+    ``{"version": 1, "as_of": "...", "code_commit": "...", "out_dir": "...",
+    "cohorts": [{"cohort": "E2", "manifest": "manifests/e2.csv",
+    "manifest_sha256": "...", "evidence": {"image_copy": {...}, ...}}]}``
+
+    Relative manifest paths resolve against the spec file's directory (or the repo
+    root for a mapping). Every manifest is parsed and hashed from the same byte
+    snapshot; a supplied/sidecar digest that disagrees raises instead of writing.
+    A missing expected digest does not block: the computed file digest is recorded
+    and later checked against the same bytes by :func:`verify_existing_cohort_audit`.
+    Unverified overlap checks are reported but never block by default.
+    """
+    base_dir = repo_root()
+    if isinstance(spec, (str, Path)):
+        spec_path = Path(spec)
+        if not spec_path.is_file():
+            raise FileNotFoundError(f"cohort audit spec does not exist: {spec_path}")
+        base_dir = spec_path.resolve().parent
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    if not isinstance(spec, Mapping):
+        raise TypeError("cohort audit spec must be a mapping or a JSON path")
+    unknown = set(spec) - set(_AUDIT_SPEC_KEYS)
+    if unknown:
+        raise ValueError(f"unknown cohort audit spec keys: {sorted(unknown)}")
+    version = spec.get("version", AUDIT_SPEC_VERSION)
+    if version != AUDIT_SPEC_VERSION:
+        raise ValueError(
+            f"cohort audit spec version {version!r} is not {AUDIT_SPEC_VERSION}"
+        )
+    entries = spec.get("cohorts")
+    if (
+        not isinstance(entries, Sequence)
+        or isinstance(entries, (str, bytes))
+        or not entries
+    ):
+        raise ValueError("cohort audit spec needs a non-empty 'cohorts' list")
+
+    record_date = as_of or spec.get("as_of") or date.today().isoformat()
+    record_commit = code_commit if code_commit is not None else spec.get("code_commit")
+    records = [
+        _cohort_record_from_spec(
+            entry, base_dir, as_of=record_date, code_commit=record_commit
+        )
+        for entry in entries
+    ]
+
+    labels = [record["cohort"] for record in records]
+    duplicates = sorted({label for label in labels if labels.count(label) > 1})
+    if duplicates:
+        raise ValueError(f"duplicate cohort labels in spec: {duplicates}")
+
+    blocking: List[Dict[str, Any]] = []
+    for record in records:
+        digest = (record.get("manifest") or {}).get("sha256")
+        if not digest:
+            blocking.append(
+                {
+                    "cohort": record.get("cohort"),
+                    "kind": "manifest_hash_missing",
+                    "reason": "record carries no manifest sha256",
+                }
+            )
+
+    destination = _resolve_out_dir(
+        out_dir if out_dir is not None else spec.get("out_dir") or AUDIT_DEFAULT_DIR
+    )
+    written = (
+        write_cohort_audit_records(
+            records, destination, as_of=record_date, code_commit=record_commit
+        )
+        if write
+        else []
+    )
+    return {
+        "version": AUDIT_SPEC_VERSION,
+        "records": records,
+        "outputs": [str(path) for path in written],
+        "ready": not blocking,
+        "blocking": blocking,
+        "unverified": _unverified_checks(records),
+    }
+
+
+def preflight_cohort_audit(
+    cohort: str,
+    manifest_path: Any,
+    *,
+    out_dir: Any = AUDIT_DEFAULT_DIR,
+    expected_sha256: Optional[str] = None,
+    evidence: Optional[Mapping[str, Any]] = None,
+    as_of: Optional[str] = None,
+    code_commit: Optional[str] = None,
+    image_id_column: str = "image_id",
+    label_column: str = "label",
+    patient_id_column: str = "patient_id",
+    split_column: str = "fold",
+    id_source: Optional[str] = None,
+    write: bool = True,
+) -> Dict[str, Any]:
+    """Produce one cohort audit record before test prediction (writes by default).
+
+    This is the producer, not the prediction gate: an auto-created record is not
+    evidence that a preflight happened earlier. Prediction code must call
+    :func:`verify_existing_cohort_audit` against the already written record.
+    """
+    entry: Dict[str, Any] = {
+        "cohort": cohort,
+        "manifest": str(manifest_path),
+        "manifest_sha256": expected_sha256,
+        "image_id_column": image_id_column,
+        "label_column": label_column,
+        "patient_id_column": patient_id_column,
+        "split_column": split_column,
+        "id_source": id_source,
+    }
+    if evidence is not None:
+        entry["evidence"] = dict(evidence)
+    payload = run_cohort_audit(
+        {"version": AUDIT_SPEC_VERSION, "cohorts": [entry]},
+        out_dir=out_dir,
+        as_of=as_of,
+        code_commit=code_commit,
+        write=write,
+    )
+    return {
+        "record": payload["records"][0],
+        "outputs": payload["outputs"],
+        "ready": payload["ready"],
+        "blocking": payload["blocking"],
+        "unverified": payload["unverified"],
+    }
+
+
+def verify_existing_cohort_audit(
+    cohort: str,
+    manifest_path: Any,
+    *,
+    audit_dir: Any = AUDIT_DEFAULT_DIR,
+    record_path: Optional[Any] = None,
+    expected_sha256: Optional[str] = None,
+    require_checks: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Verify a pre-existing audit record against the current manifest bytes.
+
+    Read-only: never creates or rewrites a record. Fails closed with
+    ``FileNotFoundError`` when the manifest or the record is missing. ``ready`` is
+    ``False`` (with ``blocking`` entries) when the record's recorded
+    ``manifest.sha256`` or a supplied ``expected_sha256`` disagrees with the digest
+    of the manifest file bytes. Unverified checks are reported in ``unverified`` and
+    only block if explicitly named in ``require_checks`` (no protocol basis to block
+    on unknowns by default). The record convention is
+    ``<audit_dir>/cohort_audit_<cohort_slug>_<YYYY-MM-DD>.json``; the newest date for
+    that slug is used when ``record_path`` is not given.
+    """
+    manifest = Path(manifest_path)
+    if not manifest.is_file():
+        raise FileNotFoundError(
+            f"manifest for cohort {cohort!r} does not exist: {manifest}"
+        )
+    if record_path is not None:
+        selected = _resolve_input_path(record_path, repo_root())
+    else:
+        candidates = find_cohort_audit_records(cohort, audit_dir)
+        if not candidates:
+            raise FileNotFoundError(
+                f"no audit record for cohort {cohort!r} under "
+                f"{_resolve_out_dir(audit_dir)}; run the preflight first"
+            )
+        selected = candidates[-1]
+    record = load_cohort_audit_record(selected)
+
+    blocking: List[Dict[str, Any]] = []
+    if _cohort_slug(str(record.get("cohort", ""))) != _cohort_slug(cohort):
+        blocking.append(
+            {
+                "cohort": cohort,
+                "kind": "cohort_mismatch",
+                "reason": f"record {selected} is for cohort "
+                f"{record.get('cohort')!r}, not {cohort!r}",
+            }
+        )
+
+    actual = sha256_file(manifest)
+    recorded = (record.get("manifest") or {}).get("sha256")
+    if recorded is None:
+        blocking.append(
+            {
+                "cohort": cohort,
+                "kind": "manifest_hash_missing",
+                "reason": "the audit record carries no manifest sha256",
+            }
+        )
+    elif str(recorded).strip().lower() != actual.lower():
+        blocking.append(
+            {
+                "cohort": cohort,
+                "kind": "manifest_hash_mismatch",
+                "reason": f"record sha256 {recorded} does not match the current "
+                f"manifest bytes {actual}; the record predates or postdates a "
+                "manifest change",
+            }
+        )
+    if expected_sha256 is not None:
+        expected = str(expected_sha256).strip().lower()
+        if expected != actual.lower():
+            blocking.append(
+                {
+                    "cohort": cohort,
+                    "kind": "expected_hash_mismatch",
+                    "reason": f"expected sha256 {expected} does not match the "
+                    f"current manifest bytes {actual}",
+                }
+            )
+        if recorded is None or str(recorded).strip().lower() != expected:
+            blocking.append(
+                {
+                    "cohort": cohort,
+                    "kind": "record_hash_mismatch",
+                    "reason": f"expected sha256 {expected} does not match the "
+                    f"record sha256 {recorded!r}",
+                }
+            )
+
+    checks = record.get("checks") or {}
+    for name in require_checks:
+        check = checks.get(name)
+        if check is None:
+            blocking.append(
+                {
+                    "cohort": cohort,
+                    "kind": "required_check_missing",
+                    "check": name,
+                    "reason": f"required check {name!r} is absent from the record",
+                }
+            )
+        elif check.get("status") == AUDIT_RESULT_UNVERIFIED:
+            blocking.append(
+                {
+                    "cohort": cohort,
+                    "kind": "required_check_unverified",
+                    "check": name,
+                    "reason": check.get("reason"),
+                }
+            )
+
+    return {
+        "record": record,
+        "path": str(selected),
+        "manifest_sha256": actual,
+        "ready": not blocking,
+        "blocking": blocking,
+        "unverified": _unverified_checks([record]),
+    }
+
+
 # ------------------------------------------------------------------- orchestration
 
 ROOT_NAMES: Tuple[str, ...] = ("siim", "vindr", "ptx498")
@@ -1702,7 +2780,7 @@ def write_report(payload: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------- CLI
 
 
-@click.command()
+@click.group(invoke_without_command=True)
 @click.option(
     "--out",
     default="reports",
@@ -1734,14 +2812,18 @@ def write_report(payload: Dict[str, Any], out_dir: Path) -> Dict[str, Any]:
     type=click.IntRange(min=1),
     help="Files decoded per VinDr metadata group, and overlays per dataset.",
 )
+@click.pass_context
 def cli(
+    ctx: click.Context,
     out: str,
     siim_root: Optional[str],
     vindr_root: Optional[str],
     ptx498_root: Optional[str],
     samples_per_group: int,
 ) -> None:
-    """Run the Section 9 pre-run data checks and write a dated report."""
+    """Run the Section 9 pre-run data checks, or a cohort-audit subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
     payload = run_checks(
         out=out,
         siim_root=siim_root,
@@ -1753,6 +2835,113 @@ def cli(
         click.echo(f"{check['id']}: {check['status']}")
     click.echo(f"markdown: {payload['outputs']['markdown']}")
     click.echo(f"json:     {payload['outputs']['json']}")
+
+
+@cli.command("cohort-audit")
+@click.option(
+    "--input",
+    "input_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Cohort audit spec JSON (version 1).",
+)
+@click.option(
+    "--out",
+    default=AUDIT_DEFAULT_DIR,
+    show_default=True,
+    help="Audit record directory; relative paths resolve against the repo root.",
+)
+@click.option("--as-of", default=None, help="Record date (YYYY-MM-DD).")
+@click.option("--code-commit", default=None, help="Code commit recorded in provenance.")
+@click.option("--no-write", is_flag=True, help="Build records without writing files.")
+@click.option(
+    "--require-ready",
+    is_flag=True,
+    help="Exit non-zero when the payload is not ready (e.g. a manifest hash issue).",
+)
+def cohort_audit_command(
+    input_path: str,
+    out: str,
+    as_of: Optional[str],
+    code_commit: Optional[str],
+    no_write: bool,
+    require_ready: bool,
+) -> None:
+    """Build one P 4.7 / M 15.18 audit record per cohort from a spec file."""
+    payload = run_cohort_audit(
+        input_path,
+        out_dir=out,
+        as_of=as_of,
+        code_commit=code_commit,
+        write=not no_write,
+    )
+    for record in payload["records"]:
+        manifest = record.get("manifest") or {}
+        click.echo(
+            f"{record['cohort']}: manifest sha256={manifest.get('sha256')} "
+            f"verified={manifest.get('verified')}"
+        )
+        for name, check in (record.get("checks") or {}).items():
+            click.echo(f"  {name}: {check.get('status')}")
+    for path in payload["outputs"]:
+        click.echo(f"record: {path}")
+    for item in payload["blocking"]:
+        click.echo(f"BLOCKING {item.get('cohort')}: {item.get('reason')}")
+    if require_ready and not payload["ready"]:
+        raise click.ClickException("cohort audit is not ready; see BLOCKING lines")
+
+
+@cli.command("verify-cohort-audit")
+@click.option("--cohort", required=True, help="Cohort label as recorded.")
+@click.option(
+    "--manifest",
+    "manifest_path",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Current cohort manifest whose bytes must match the record.",
+)
+@click.option(
+    "--audit-dir",
+    default=AUDIT_DEFAULT_DIR,
+    show_default=True,
+    help="Directory holding the audit records.",
+)
+@click.option("--record", "record_path", default=None, help="Explicit record path.")
+@click.option(
+    "--expected-sha256", default=None, help="Expected manifest file digest (hex)."
+)
+@click.option(
+    "--require-check",
+    "require_checks",
+    multiple=True,
+    help="Check name that must exist and be verified (repeatable).",
+)
+def verify_cohort_audit_command(
+    cohort: str,
+    manifest_path: str,
+    audit_dir: str,
+    record_path: Optional[str],
+    expected_sha256: Optional[str],
+    require_checks: Tuple[str, ...],
+) -> None:
+    """Verify a pre-existing audit record against the current manifest bytes."""
+    result = verify_existing_cohort_audit(
+        cohort,
+        manifest_path,
+        audit_dir=audit_dir,
+        record_path=record_path,
+        expected_sha256=expected_sha256,
+        require_checks=require_checks,
+    )
+    click.echo(f"record: {result['path']}")
+    click.echo(f"manifest_sha256: {result['manifest_sha256']}")
+    click.echo(f"ready: {result['ready']}")
+    for item in result["unverified"]:
+        click.echo(f"unverified {item.get('check')}: {item.get('reason')}")
+    if not result["ready"]:
+        for item in result["blocking"]:
+            click.echo(f"BLOCKING {item.get('kind')}: {item.get('reason')}")
+        raise click.ClickException("cohort audit verification failed")
 
 
 if __name__ == "__main__":
