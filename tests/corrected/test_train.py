@@ -174,6 +174,43 @@ def _development_labels():
     }
 
 
+# --------------------------------------------------------------- fold summary
+
+
+def test_fold_summary_hand_computed_unweighted_mean_and_sample_sd():
+    folds = [
+        {"val_auroc": 0.6, "val_auprc": 0.5},
+        {"val_auroc": 0.8, "val_auprc": 0.7},
+        {"val_auroc": 0.7, "val_auprc": 0.6},
+    ]
+    summary = train_kfold.fold_summary(folds)
+    assert summary["auroc"]["mean"] == pytest.approx(0.7)
+    assert summary["auroc"]["sd"] == pytest.approx(0.1, rel=1e-12, abs=1e-12)
+    assert summary["auprc"]["mean"] == pytest.approx(0.6)
+    assert summary["auprc"]["sd"] == pytest.approx(0.1, rel=1e-12, abs=1e-12)
+
+
+def test_fold_summary_is_none_when_a_fold_metric_is_undefined():
+    folds = [
+        {"val_auroc": 0.6, "val_auprc": 0.5},
+        {"val_auroc": 0.8, "val_auprc": None},
+        {"val_auroc": 0.7, "val_auprc": 0.6},
+    ]
+    summary = train_kfold.fold_summary(folds)
+    assert summary["auroc"]["mean"] == pytest.approx(0.7)
+    assert summary["auprc"]["mean"] is None
+    assert summary["auprc"]["sd"] is None
+
+
+def test_fold_summary_sd_is_none_for_a_single_fold():
+    summary = train_kfold.fold_summary([{"val_auroc": 0.6, "val_auprc": 0.5}])
+    assert summary["auroc"]["mean"] == pytest.approx(0.6)
+    assert summary["auroc"]["sd"] is None
+    assert summary["auprc"]["mean"] == pytest.approx(0.5)
+    assert summary["auprc"]["sd"] is None
+
+
+
 # ------------------------------------------------------------------ oof_threshold
 
 
@@ -247,6 +284,10 @@ def _fake_record(tmp_path, k_folds=2, model_name="dummy", img_size=8):
                 "n_train": 6,
                 "n_val": 2,
                 "pos_weight": 3.0,
+                "n_pos": 1,
+                "n_neg": 1,
+                "prevalence": 0.5,
+                "val_auprc": 0.6 + 0.1 * fold,
             }
         )
     record = {
@@ -258,8 +299,14 @@ def _fake_record(tmp_path, k_folds=2, model_name="dummy", img_size=8):
         "folds": folds,
         "S_h": float(np.mean([entry["val_auroc"] for entry in folds])),
         "pooled_oof_auroc": 0.75,
+        "pooled_oof_auprc": 0.7,
         "tau": 0.4,
         "target_sensitivity": 0.95,
+        # [0.5, 0.6] -> mean 0.55, sample sd sqrt(0.005) = 0.070710678...
+        "fold_summary": {
+            "auroc": {"mean": 0.55, "sd": float(np.std([0.5, 0.6], ddof=1))},
+            "auprc": {"mean": 0.65, "sd": float(np.std([0.6, 0.7], ddof=1))},
+        },
     }
     oof = pd.DataFrame(
         {
@@ -338,6 +385,69 @@ def test_cv_record_write_rejects_duplicate_oof_ids(tmp_path, ckpt_dir):
     record, oof = _fake_record(tmp_path)
     oof.loc[1, "image_id"] = "img0"
     with pytest.raises(ValueError, match="duplicated image_id"):
+        write_cv_record(record, oof)
+
+
+def test_cv_record_without_extension_keys_still_validates(tmp_path, ckpt_dir):
+    """Records written before §15.1.1/§15.6.3 must keep loading unchanged."""
+    record, oof = _fake_record(tmp_path)
+    for key in ("pooled_oof_auprc", "fold_summary"):
+        record.pop(key)
+    for entry in record["folds"]:
+        for key in ("n_pos", "n_neg", "prevalence", "val_auprc"):
+            entry.pop(key)
+
+    write_cv_record(record, oof)
+    loaded = load_cv_record("dummy", 8)
+    assert "fold_summary" not in loaded
+    assert "pooled_oof_auprc" not in loaded
+    assert "val_auprc" not in loaded["folds"][0]
+
+
+def test_cv_record_extension_keys_roundtrip(tmp_path, ckpt_dir):
+    record, oof = _fake_record(tmp_path)
+    write_cv_record(record, oof)
+
+    loaded = load_cv_record("dummy", 8)
+    assert loaded["pooled_oof_auprc"] == pytest.approx(0.7)
+    assert loaded["fold_summary"] == record["fold_summary"]
+    assert [entry["n_pos"] for entry in loaded["folds"]] == [1, 1]
+    assert [entry["n_neg"] for entry in loaded["folds"]] == [1, 1]
+    assert [entry["prevalence"] for entry in loaded["folds"]] == pytest.approx(
+        [0.5, 0.5]
+    )
+    assert [entry["val_auprc"] for entry in loaded["folds"]] == pytest.approx(
+        [0.6, 0.7]
+    )
+
+
+def test_cv_record_rejects_partial_fold_extension(tmp_path, ckpt_dir):
+    record, oof = _fake_record(tmp_path)
+    record["folds"][0].pop("val_auprc")
+    with pytest.raises(RuntimeError, match="partial"):
+        write_cv_record(record, oof)
+
+
+def test_cv_record_rejects_partial_record_extension(tmp_path, ckpt_dir):
+    record, oof = _fake_record(tmp_path)
+    record.pop("fold_summary")
+    with pytest.raises(RuntimeError, match="partial"):
+        write_cv_record(record, oof)
+
+
+def test_cv_record_rejects_fold_counts_disagreeing_with_n_val(tmp_path, ckpt_dir):
+    record, oof = _fake_record(tmp_path)
+    record["folds"][0]["n_pos"] = 2
+    with pytest.raises(RuntimeError, match="n_pos"):
+        write_cv_record(record, oof)
+
+
+def test_cv_record_rejects_non_null_auprc_for_a_single_class_fold(tmp_path, ckpt_dir):
+    record, oof = _fake_record(tmp_path)
+    record["folds"][0]["n_pos"] = 0
+    record["folds"][0]["n_neg"] = 2
+    record["folds"][0]["prevalence"] = 0.0
+    with pytest.raises(RuntimeError, match="val_auprc"):
         write_cv_record(record, oof)
 
 
@@ -577,6 +687,94 @@ def test_train_with_kfold_end_to_end_writes_valid_record_and_oof(tmp_path, ckpt_
     assert fold_checkpoints(loaded) == [
         entry["checkpoint_path"] for entry in on_disk["folds"]
     ]
+
+
+def test_train_with_kfold_records_fold_metrics_and_summary(
+    tmp_path, ckpt_dir, monkeypatch
+):
+    """§15.1.1/§15.6.3: per-fold n/prevalence/AP and the unweighted mean ± sample SD.
+
+    Fold predictions are fixed, so every expected value is hand-computed:
+    fold 0 (P N P N): AUPRC = 1/2*1 + 1/2*(2/3) = 5/6, AUROC = 3/4;
+    fold 1 (P N N P): AUPRC = 1/2*1 + 1/2*(2/4) = 3/4, AUROC = 0.5.
+    """
+    labels = _development_labels()
+    fold_of_id = {
+        "img0": 0,
+        "img1": 0,
+        "img2": 0,
+        "img3": 0,
+        "img4": 1,
+        "img5": 1,
+        "img6": 1,
+        "img7": 1,
+    }
+    probs = {
+        "img0": 0.9,
+        "img1": 0.8,
+        "img2": 0.7,
+        "img3": 0.6,
+        "img4": 0.95,
+        "img5": 0.8,
+        "img6": 0.3,
+        "img7": 0.5,
+    }
+    manifest_path = tmp_path / "siim_folds.csv"
+    manifest = _manifest(manifest_path, fold_of_id, labels)
+
+    def fixed_predict(model, val_loader, device):
+        subset = val_loader.dataset
+        ids = [subset.dataset.image_ids[index] for index in subset.indices]
+        return ids, np.asarray([probs[image_id] for image_id in ids], dtype=np.float64)
+
+    monkeypatch.setattr(train_kfold, "_predict_val_fold", fixed_predict)
+
+    record = train_kfold.train_with_kfold(
+        TinyDataset(labels),
+        TinyDataset(labels),
+        k_folds=2,
+        num_epochs=1,
+        batch_size=4,
+        num_workers=0,
+        img_size=8,
+        fold_manifest=manifest,
+        fold_manifest_path=manifest_path,
+        model_name="dummy",
+        model_factory=_factory(),
+        trainer_kwargs=TRAINER_KWARGS,
+    )
+
+    assert [entry["n_pos"] for entry in record["folds"]] == [2, 2]
+    assert [entry["n_neg"] for entry in record["folds"]] == [2, 2]
+    assert [entry["prevalence"] for entry in record["folds"]] == pytest.approx(
+        [0.5, 0.5]
+    )
+    assert [entry["val_auprc"] for entry in record["folds"]] == pytest.approx(
+        [5 / 6, 3 / 4]
+    )
+    # Pooled OOF ranking: P P N N P N N P -> 1/4*(1 + 1 + 3/5 + 4/8) = 0.775.
+    assert record["pooled_oof_auprc"] == pytest.approx(0.775)
+    assert record["pooled_oof_auroc"] == pytest.approx(0.625)
+    # Selection score and threshold keep their previous definitions.
+    assert record["S_h"] == pytest.approx(0.625)
+    assert record["tau"] == pytest.approx(0.3)
+    assert record["fold_summary"]["auroc"]["mean"] == pytest.approx(0.625)
+    assert record["fold_summary"]["auroc"]["sd"] == pytest.approx(
+        (0.75 - 0.5) / np.sqrt(2)
+    )
+    assert record["fold_summary"]["auprc"]["mean"] == pytest.approx(
+        (5 / 6 + 3 / 4) / 2
+    )
+    assert record["fold_summary"]["auprc"]["sd"] == pytest.approx(
+        (5 / 6 - 3 / 4) / np.sqrt(2)
+    )
+
+    loaded = load_cv_record("dummy", 8)
+    assert loaded["pooled_oof_auprc"] == record["pooled_oof_auprc"]
+    assert loaded["fold_summary"] == record["fold_summary"]
+    assert [entry["val_auprc"] for entry in loaded["folds"]] == pytest.approx(
+        [5 / 6, 3 / 4]
+    )
 
 
 def test_training_rejects_frame_that_does_not_match_hashed_manifest(

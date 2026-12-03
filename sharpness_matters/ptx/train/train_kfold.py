@@ -16,6 +16,7 @@
 import numpy as np
 import os
 import glob
+import hashlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -26,7 +27,7 @@ import torch
 from pytorch_lightning import Trainer
 from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.callbacks.early_stopping import EarlyStopping
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 from torch.utils.data import DataLoader, Subset, Dataset
 
 from sharpness_matters.ptx.corrected.cv_record import (
@@ -35,7 +36,12 @@ from sharpness_matters.ptx.corrected.cv_record import (
     run_dir,
     write_cv_record,
 )
-from sharpness_matters.ptx.corrected.threshold import oof_threshold
+from sharpness_matters.ptx.corrected.threshold import (
+    OOF_COMPLETION_NAME,
+    oof_threshold,
+    verify_oof_artifacts,
+    write_oof_metrics,
+)
 from sharpness_matters.ptx.datasets.siim_acr_classification_dataset import (
     ChestXrayDataset,
 )
@@ -292,6 +298,40 @@ def _predict_val_fold(
     return image_ids, np.asarray(probs, dtype=np.float64)
 
 
+def _mean_sample_sd(values: List[Any]):
+    """Unweighted mean and sample SD (ddof=1) of defined values, or (None, None).
+
+    M §15.1.1 / §15.6.3: a fold metric that is undefined (None) leaves the whole
+    summary undefined rather than averaging the remaining folds; one fold alone has
+    no sample SD. Never returns NaN.
+    """
+    if not values or any(value is None for value in values):
+        return None, None
+    numbers = [float(value) for value in values]
+    mean = float(np.mean(numbers))
+    if len(numbers) < 2:
+        return mean, None
+    return mean, float(np.std(numbers, ddof=1))
+
+
+def fold_summary(fold_records: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Mean ± sample SD of the per-fold AUROC and AUPRC (§15.1.1).
+
+    The five fold values are weighted equally; pooled OOF values are reported
+    separately and never enter this summary.
+    """
+    auroc_mean, auroc_sd = _mean_sample_sd(
+        [entry["val_auroc"] for entry in fold_records]
+    )
+    auprc_mean, auprc_sd = _mean_sample_sd(
+        [entry["val_auprc"] for entry in fold_records]
+    )
+    return {
+        "auroc": {"mean": auroc_mean, "sd": auroc_sd},
+        "auprc": {"mean": auprc_mean, "sd": auprc_sd},
+    }
+
+
 def train_with_kfold(
     dataset: Dataset,
     eval_dataset: Optional[Dataset] = None,
@@ -309,6 +349,7 @@ def train_with_kfold(
     fold_manifest_path: Optional[Union[str, Path]] = None,
     model_factory: Optional[Callable[..., pl.LightningModule]] = None,
     trainer_kwargs: Optional[Dict[str, Any]] = None,
+    fold_diagnostic: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Cross-validate one model/resolution and write the CV record + OOF predictions.
 
@@ -331,6 +372,11 @@ def train_with_kfold(
             author's `CNNBinaryClassifier` selection.
         trainer_kwargs: overrides merged over the author's `Trainer` arguments (tests
             use it for CPU and short runs).
+        fold_diagnostic: optional diagnostic callback, called once per fold after the
+            restored best checkpoint's OOF pass, with the fold index, train indices,
+            eval dataset, restored model (CPU/eval), checkpoint path and SHA-256. It
+            must not mutate the model or datasets and writes nothing itself; raising
+            aborts the run.
 
     Returns:
         The CV record that was written to `run_dir(model_name, img_size)`.
@@ -468,6 +514,7 @@ def train_with_kfold(
                 f"fold {fold}: best checkpoint epoch {best_epoch} is outside "
                 f"1..{stopped_epoch} epochs actually trained"
             )
+        checkpoint_sha256 = file_sha256(best_model_path)
 
         # 5.7/5.8: score the fold with the restored best checkpoint, not the last epoch.
         # B (OOF device): `teardown()` already put the module back on CPU, so the OOF
@@ -484,6 +531,27 @@ def train_with_kfold(
                 f"({len(pred_ids)} predictions, {len(val_idx)} expected)"
             )
 
+        if fold_diagnostic is not None:
+            # Diagnostic-only hook (ticket 12A): the callback runs its own pass over
+            # `train_idx` with `eval_dataset`; it may not mutate the model or datasets.
+            # Eval mode + no-grad keep BatchNorm statistics and autograd untouched.
+            was_training = model.training
+            model.eval()
+            try:
+                with torch.no_grad():
+                    fold_diagnostic(
+                        {
+                            "fold": fold,
+                            "train_idx": list(train_idx),
+                            "eval_dataset": eval_dataset,
+                            "model": model,
+                            "checkpoint_path": str(best_model_path),
+                            "checkpoint_sha256": checkpoint_sha256,
+                        }
+                    )
+            finally:
+                model.train(was_training)
+
         y_val = np.asarray([labels[image_id] for image_id in pred_ids], dtype=int)
         try:
             fold_auroc = float(roc_auc_score(y_val, probs))
@@ -492,17 +560,32 @@ def train_with_kfold(
                 f"fold {fold}: AUROC is undefined for {len(val_idx)} validation images"
             ) from error
 
+        # M §15.1.1 / §15.6.3: the fold's own prevalence is the PR baseline and its
+        # validation AP uses the same step-wise average precision as the pooled OOF.
+        val_pos = int(np.count_nonzero(y_val == 1))
+        val_neg = int(y_val.size - val_pos)
+        fold_prevalence = float(val_pos / y_val.size) if y_val.size else None
+        fold_auprc = (
+            float(average_precision_score(y_val, probs))
+            if val_pos and val_neg
+            else None
+        )
+
         fold_records.append(
             {
                 "fold": fold,
                 "best_epoch": best_epoch,
                 "stopped_epoch": stopped_epoch,
                 "checkpoint_path": str(best_model_path),
-                "sha256": file_sha256(best_model_path),
+                "sha256": checkpoint_sha256,
                 "val_auroc": fold_auroc,
                 "n_train": len(train_idx),
                 "n_val": len(val_idx),
                 "pos_weight": float(pos_weight),
+                "n_pos": val_pos,
+                "n_neg": val_neg,
+                "prevalence": fold_prevalence,
+                "val_auprc": fold_auprc,
             }
         )
         oof_rows.extend(
@@ -538,6 +621,8 @@ def train_with_kfold(
         raise RuntimeError(
             "pooled OOF AUROC is undefined: the OOF set has a single class"
         ) from error
+    # M §15.1.1 / §15.6.3: pooled OOF AP is a separate row, never a fold SD.
+    pooled_oof_auprc = float(average_precision_score(oof["label"], oof["prob"]))
     tau = oof_threshold(
         oof["label"].to_numpy(), oof["prob"].to_numpy(), target_sensitivity
     )
@@ -553,14 +638,35 @@ def train_with_kfold(
         "folds": fold_records,
         "S_h": float(np.mean([entry["val_auroc"] for entry in fold_records])),
         "pooled_oof_auroc": pooled_oof_auroc,
+        "pooled_oof_auprc": pooled_oof_auprc,
         "tau": tau,
         "target_sensitivity": target_sensitivity,
+        "fold_summary": fold_summary(fold_records),
     }
+    output_directory = run_dir(model_name, img_size)
+    completion_path = output_directory / OOF_COMPLETION_NAME
+    if completion_path.is_file():
+        # A completed OOF run is write-once: refuse before `write_cv_record` can
+        # replace its OOF csv, unless this retrain produces the exact same frame.
+        completion = verify_oof_artifacts(record, directory=output_directory)
+        expected_oof = oof.to_csv(index=False)
+        expected_digest = hashlib.sha256(expected_oof.encode("utf-8")).hexdigest()
+        if completion["artifacts"]["oof_csv"]["sha256"] != expected_digest:
+            raise RuntimeError(
+                f"{completion_path}: a completed OOF run already exists and this "
+                "retrain produces a different oof_predictions.csv; refusing to "
+                "replace a locked OOF completion record (rerun under a new run "
+                "directory)"
+            )
     record_path = write_cv_record(record, oof)
+    # M §15.2/§15.6.3: the τ selection trace and the OOF metric summary are recorded
+    # next to the cv record, from the same OOF frame and locked τ.
+    oof_metrics_path = write_oof_metrics(record, oof)
     logger.info(
         f"\nK-Fold Cross-Validation Results: S(h)={record['S_h']:.4f} "
         f"pooled OOF AUROC={pooled_oof_auroc:.4f} tau={tau:.6f} "
-        f"target_sensitivity={target_sensitivity} -> {record_path}"
+        f"target_sensitivity={target_sensitivity} -> {record_path} "
+        f"(OOF metrics: {oof_metrics_path})"
     )
     return record
 

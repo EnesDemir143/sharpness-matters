@@ -9,6 +9,7 @@ Check: tests/corrected/test_train.py::test_cv_record_*.
 """
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Union
 
@@ -47,6 +48,10 @@ RECORD_KEYS = [
     "target_sensitivity",
     "oof_csv",
 ]
+# M §15.1.1 / §15.6.3: appended after the frozen contract, so they are optional in
+# validation (records written earlier keep loading) but the trainer always writes them.
+FOLD_EXTENSION_KEYS = ["n_pos", "n_neg", "prevalence", "val_auprc"]
+RECORD_EXTENSION_KEYS = ["pooled_oof_auprc", "fold_summary"]
 
 
 def file_sha256(path: Union[str, Path]) -> str:
@@ -78,6 +83,7 @@ def write_cv_record(record: Dict[str, Any], oof_df: pd.DataFrame) -> Path:
     _check_folds(record, context="write")
     _check_oof(oof_df)
     _check_provenance(record, context="write")
+    _check_metrics_extension(record, context="write")
 
     directory = run_dir(record["model_name"], record["img_size"])
     directory.mkdir(parents=True, exist_ok=True)
@@ -107,6 +113,7 @@ def load_cv_record(model_name: str, img_size: int) -> Dict[str, Any]:
         record = json.load(handle)
 
     _check_folds(record, context=f"load ({json_path})")
+    _check_metrics_extension(record, context=f"load ({json_path})")
     for entry in sorted(record["folds"], key=lambda e: int(e["fold"])):
         checkpoint = Path(entry["checkpoint_path"])
         if not checkpoint.is_file():
@@ -195,12 +202,121 @@ def _check_folds(record: Dict[str, Any], context: str) -> None:
             raise RuntimeError(
                 f"fold entry {entry.get('fold')} is missing keys {missing} ({context})"
             )
+        _check_fold_extension(entry, context)
         indices.append(int(entry["fold"]))
     if sorted(indices) != list(range(k_folds)):
         raise RuntimeError(
             f"cv record fold indices {sorted(indices)} are not exactly 0..{k_folds - 1} "
             f"({context})"
         )
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _check_fold_extension(entry: Dict[str, Any], context: str) -> None:
+    """Validate the M §15.1.1 fold metrics when a record carries them (optional)."""
+    fold = entry.get("fold")
+    present = [key for key in FOLD_EXTENSION_KEYS if key in entry]
+    if not present:
+        return
+    missing = [key for key in FOLD_EXTENSION_KEYS if key not in entry]
+    if missing:
+        raise RuntimeError(
+            f"fold entry {fold} carries a partial metric extension, missing "
+            f"{missing} ({context})"
+        )
+
+    for key in ("n_pos", "n_neg"):
+        value = entry[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise RuntimeError(
+                f"fold entry {fold}: {key} must be a non-negative integer, got "
+                f"{value!r} ({context})"
+            )
+    if entry["n_pos"] + entry["n_neg"] != int(entry["n_val"]):
+        raise RuntimeError(
+            f"fold entry {fold}: n_pos ({entry['n_pos']}) + n_neg ({entry['n_neg']}) "
+            f"does not equal n_val ({entry['n_val']}) ({context})"
+        )
+
+    n_total = entry["n_pos"] + entry["n_neg"]
+    prevalence = entry["prevalence"]
+    expected = None if n_total == 0 else entry["n_pos"] / n_total
+    if expected is None:
+        if prevalence is not None:
+            raise RuntimeError(
+                f"fold entry {fold}: prevalence must be null for an empty fold, got "
+                f"{prevalence!r} ({context})"
+            )
+    elif not _is_finite_number(prevalence) or not math.isclose(
+        float(prevalence), expected, rel_tol=1e-9, abs_tol=1e-12
+    ):
+        raise RuntimeError(
+            f"fold entry {fold}: prevalence {prevalence!r} does not equal "
+            f"n_pos/(n_pos+n_neg) = {expected!r} ({context})"
+        )
+
+    auprc = entry["val_auprc"]
+    if n_total == 0 or entry["n_pos"] == 0 or entry["n_neg"] == 0:
+        if auprc is not None:
+            raise RuntimeError(
+                f"fold entry {fold}: val_auprc must be null when a class is absent, "
+                f"got {auprc!r} ({context})"
+            )
+    elif not _is_finite_number(auprc) or not 0.0 <= float(auprc) <= 1.0:
+        raise RuntimeError(
+            f"fold entry {fold}: val_auprc must be a number in [0, 1], got "
+            f"{auprc!r} ({context})"
+        )
+
+
+def _check_metrics_extension(record: Dict[str, Any], context: str) -> None:
+    """Validate the M §15.6.3 record-level fold summary when present (optional)."""
+    present = [key for key in RECORD_EXTENSION_KEYS if key in record]
+    if not present:
+        return
+    missing = [key for key in RECORD_EXTENSION_KEYS if key not in record]
+    if missing:
+        raise RuntimeError(
+            f"cv record carries a partial metric extension, missing {missing} "
+            f"({context})"
+        )
+
+    pooled = record["pooled_oof_auprc"]
+    if pooled is not None and (
+        not _is_finite_number(pooled) or not 0.0 <= float(pooled) <= 1.0
+    ):
+        raise RuntimeError(
+            f"cv record pooled_oof_auprc must be a number in [0, 1] or null, got "
+            f"{pooled!r} ({context})"
+        )
+
+    summary = record["fold_summary"]
+    if not isinstance(summary, dict) or set(summary) != {"auroc", "auprc"}:
+        raise RuntimeError(
+            "cv record fold_summary must map exactly 'auroc' and 'auprc' to "
+            f"{{'mean', 'sd'}} blocks, got {summary!r} ({context})"
+        )
+    for metric, block in summary.items():
+        if not isinstance(block, dict) or set(block) != {"mean", "sd"}:
+            raise RuntimeError(
+                f"cv record fold_summary[{metric!r}] must be a {{'mean', 'sd'}} "
+                f"block, got {block!r} ({context})"
+            )
+        for statistic, value in block.items():
+            if value is not None and (
+                not _is_finite_number(value) or not 0.0 <= float(value) <= 1.0
+            ):
+                raise RuntimeError(
+                    f"cv record fold_summary[{metric!r}][{statistic!r}] must be a "
+                    f"number in [0, 1] or null, got {value!r} ({context})"
+                )
 
 
 def _check_provenance(record: Dict[str, Any], context: str) -> None:
