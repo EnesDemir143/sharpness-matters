@@ -168,12 +168,20 @@ uv run python -m sharpness_matters.ptx.train.train_kfold --model_name densenet
 uv run python -m sharpness_matters.ptx.train.train_kfold --model_name resnet
 ```
 
+Training publishes `oof_completion.json` (+ `.sha256`) last: it binds the SHA-256 of `oof_predictions.csv`, the τ grid and the OOF summary plus the locked τ. `select`/baseline evaluation call `verify_oof_artifacts` (and `verify_tau`) before using a run; a missing, unlocked or changed completion record is refused, never repaired.
+
 **8. Classification evaluation (ID-keyed predictions, decision `p >= τ`):** E5 is not evaluated on B (run A owns it — decision of 25 Kasım 2026), so no E5 mode or `--e5_manifest` option exists.
 ```bash
 uv run python -m sharpness_matters.ptx.evaluation.evaluate_kfold --validation_mode holdout
 uv run python -m sharpness_matters.ptx.evaluation.evaluate_kfold --validation_mode vindr_test     # E2 official-test subset
 uv run python -m sharpness_matters.ptx.evaluation.evaluate_kfold --validation_mode chexlocalize   # E4 classification
 uv run python -m sharpness_matters.ptx.evaluation.evaluate_kfold --validation_mode vindr_wide     # E2 all 18,000 images (+ label_any sensitivity AUROC)
+```
+
+**Cohort-audit preflight (P 4.7 / M 15.18):** before a cohort is opened for prediction, write a dated audit record per cohort and verify it read-only against the current manifest bytes. `ptx3 predict` calls the verifier itself; it never writes or repairs a record. Records are `<audit_dir>/cohort_audit_<cohort>_<date>.json` (provisional until M 17 is fixed) and bind the manifest *file* SHA-256. A partial patient identifier or an unknown counterpart scope reports an empty intersection as `doğrulanamadı`, never as `örtüşme yok`; a concrete shared ID is `örtüşme bulundu`.
+```bash
+uv run python -m sharpness_matters.ptx.corrected.data_checks cohort-audit --input <spec.json> --out reports/cohort_audit
+uv run python -m sharpness_matters.ptx.corrected.data_checks verify-cohort-audit --cohort <name> --manifest <manifest.csv>
 ```
 
 **9. Saliency evaluation (GT kept on its reference grid; decision-independent K1 cohort):**
@@ -189,22 +197,28 @@ uv run python -m sharpness_matters.ptx.corrected.analysis lock plans/analysis_pl
 uv run python -m sharpness_matters.ptx.corrected.analysis run plans/analysis_plan.json --out-dir reports/analysis
 ```
 
+The example is a **schema template** for this standalone CLI, not the H4/L gate registration. The authoritative B plan — the classification families plus the L-arm and H-arm gates (B, F and localization gates at the fixed one-sided `alpha = 0.025`) — is generated from naming rules by `ptx3.report.plans.build_final_plan`, invoked as `uv run ptx3 report plan --baseline-dir ... --fd-pred-root ... --xai-root ... --out runs/selection/analysis_plan.json` (its `_h` sibling is written next to it). Generate and lock that file for a B analysis; do not add a gate family to the example by hand.
+
+Each output row carries `p_raw`, `p_adjusted` and `correction_applied`: `p_adjusted` is the value after the family's registered correction (`bh` or `holm`) and equals `p_raw` in a single-comparison family, `correction_applied` is that method's label (`"bh"`, `"holm"`, or `"none"` for a gate family and for the CI-only E4-XAI comparison, which are never corrected), and `reject` is the family-level decision at the family `alpha`. A gate row instead reports `p_gate`/`lower_bound`/`decision` at its own arm level and its `reject` repeats the gate decision.
+
 Classification inputs name their probability column per side: use `prob_column` when both CSVs use the same name, or `prob_column_a`/`prob_column_b` when they differ (for example the A branch's stage-1 `score` vs the B branch's `prob`). Both names are part of the locked plan, and a missing column raises instead of falling back to the other side.
 ```json
 "inputs": {"a": ".../stage1_scores.csv", "b": ".../stage2_ids.csv",
            "prob_column_a": "score", "prob_column_b": "prob", "label_column": "label"}
 ```
 
-Every `saliency_paired` comparison also registers `p_method`, so the p-value is never SciPy's data-dependent `method="auto"`: `"approx"` is the explicit normal approximation (use it for large cohorts, e.g. n=498), `"permutation"` is the exhaustive 2^n sign-flip test on the tie-averaged signed ranks (small continuous cohorts, at most 20 non-zero differences, requires `"zero_method": "wilcox"`), and `"mcnemar_exact"` is the two-sided exact binomial on the discordant pairs of a binary 0/1 hit metric (`zero_method` is still required and recorded but not applied, since a zero difference is a concordant pair). A missing key, `"auto"`, `"exact"` or another value fails validation, and `p_method` on a `classification_auroc` comparison is rejected (DeLong is fixed by the plan).
+Every image-unit `saliency_paired` comparison also registers `p_method`, so the p-value is never SciPy's data-dependent `method="auto"`: `"approx"` is the explicit normal approximation (use it for large cohorts, e.g. n=498), `"permutation"` is the exhaustive 2^n sign-flip test on the tie-averaged signed ranks (small continuous cohorts, at most 20 non-zero differences, requires `"zero_method": "wilcox"`), and `"mcnemar_exact"` is the two-sided exact binomial on the discordant pairs of a binary 0/1 hit metric (`zero_method` is still required and recorded but not applied, since a zero difference is a concordant pair). A missing key, `"auto"`, `"exact"` or another value fails validation, and `p_method` on a `classification_auroc` comparison is rejected (DeLong is fixed by the plan). A patient-unit `saliency_paired` comparison (E4-XAI) is CI-only and registers neither `p_method` nor `zero_method`.
 ```json
 "zero_method": "wilcox", "p_method": "approx"
 ```
 
-Comparisons whose cohort repeats patients (the CheXlocalize E4 cohorts: 720 images / 700 patients and 16 images / 15 patients) register `"uncertainty_unit": "patient"` plus `"patient_manifest"` in `inputs` — a frozen `image_id`/`patient_id` CSV with its `.sha256` and `.record.json`, loaded with `load_frozen`, so every aligned image must map to a non-empty patient or the run raises before writing anything. The estimate stays the pooled paired difference, but `classification_auroc` takes a cluster percentile bootstrap that resamples patients and keeps all images of each drawn patient; its p-value is still the image-level paired DeLong test, which cannot model the clustering, and the row says so with `p_clustering_aware: false`. `saliency_paired` at patient level collapses to one value per patient (the mean of that patient's `b - a`) and runs the registered `p_method` and bootstrap on those patient values, so `n` counts patients (`n_images` is also recorded) and `mcnemar_exact` is rejected there. Rows carry `n_patients`, `n_multi_image_patients`, `patient_manifest_sha256` and `p_clustering_aware`; image-unit rows leave the patient fields empty.
+Comparisons whose cohort repeats patients (the CheXlocalize E4 cohorts: 720 images / 700 patients and 16 images / 15 patients) register `"uncertainty_unit": "patient"` plus `"patient_manifest"` in `inputs` — a frozen `image_id`/`patient_id` CSV with its `.sha256` and `.record.json`, loaded with `load_frozen`, so every aligned image must map to a non-empty patient or the run raises before writing anything. The estimate stays the pooled paired difference, but `classification_auroc` takes a cluster percentile bootstrap that resamples patients and keeps all images of each drawn patient; its p-value is still the image-level paired DeLong test, which cannot model the clustering, and the row says so with `p_clustering_aware: false`. `saliency_paired` at patient level (E4-XAI) is descriptive: it collapses to one value per patient (the mean of that patient's `b - a`) and reports that mean with its cluster-bootstrap CI only, so `n` counts patients (`n_images` is also recorded), there is no p-value, `reject` or correction, and `p_method`/`zero_method` are rejected there. Rows carry `n_patients`, `n_multi_image_patients`, `patient_manifest_sha256` and, for classification, `p_clustering_aware`; image-unit rows leave the patient fields empty.
 ```json
 "uncertainty_unit": "patient", "inputs": {"a": "...", "b": "...",
   "patient_manifest": "manifests/chexlocalize_cls.csv"}
 ```
+
+Gate arms and status gating. A `saliency_gate` may carry an `arm` label; `run_plan` then writes `arms.csv`/`arms.json` with one intersection-union record per arm (`p_arm` = the largest gate p-value, `pass` iff every registered gate was tested and passed, no correction between arms, `conditional_on_s: true` because the sanity gate S is not registered). An `optional_arm` comparison may also register `requires`, a list of `{file, key, pass, not_applicable}` items naming a JSON status file and a dotted key: a value in `pass` lets it run, a value in `not_applicable` records `not_applicable`, and a missing file, missing key or any other value records `not_tested` (fail-closed), so an existing input CSV is never sufficient on its own. A family declared `"endpoint_class": "xai_secondary"` is one pre-registered Holm/BH family of `saliency_paired` comparisons spanning the XAI endpoint classes; a comparison that was not run keeps its place in the family with p = 1, and CI-only comparisons are not counted. The E4-XAI (CheXlocalize) descriptive H comparison must not read the E3 (PTX-498) divergence verdict: its only `requires` item is `h_identity == "ok"`, its own CheXlocalize divergence status is reported from `summary.json` (`cohorts.chexlocalize.divergence`) without a pass/fail rule, and no strict E4 publication rule is declared.
 
 The author's `p_value_classification.py`, `p_value_saliency.py`, `train_sweep.py` and `compare_cv_tune.py` are not part of B.
 
