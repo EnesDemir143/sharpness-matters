@@ -1,70 +1,7 @@
 {
   "plan_version": 1,
-  "description": "Stage-2 (B) pre-registered statistics plan. TEMPLATE: every input path is a placeholder and must be replaced before lock_plan(); relative paths resolve against this file's directory. A family must be endpoint-homogeneous; classification AUROC comparisons use the classification endpoint and are never mixed with the XAI endpoints (localization, sanity, faithfulness). Every saliency_paired comparison also registers `p_method`, never leaving the choice to SciPy's `auto`: `approx` is the explicit normal approximation for large cohorts (more than 20 pairs, e.g. n=498), `permutation` is the exhaustive 2^n sign-flip test on the tie-averaged signed ranks for small continuous cohorts (n<=20 non-zero differences, requires zero_method wilcox), and `mcnemar_exact` is the two-sided exact binomial on the discordant pairs of a binary 0/1 hit metric. Both template cohorts below are SIIM holdout cohorts larger than 20 images and the PTX-498 cohort is 498 pairs, so those image-unit comparisons register `approx`. The last two families are the patient-level templates: `uncertainty_unit` = patient plus `inputs.patient_manifest` (a frozen image_id/patient_id manifest) resamples patients instead of images, and the saliency comparison then tests one mean difference per patient, so the CheXlocalize XAI cohort (15 patients) registers `permutation`. Families cover E1 (SIIM holdout), E2 (VinDr: all 18,000 images, plus the 3,000-image official-test subset as a second comparison of the same prediction files), E3 (PTX-498 saliency localization) and E4 (CheXlocalize); the secondary E5 runs are outside the A↔B analysis and are not registered here.",
+  "description": "Stage-2 (B) pre-registered statistics plan. TEMPLATE: every input path is a placeholder and must be replaced before lock_plan(); relative paths resolve against this file's directory. A family must be endpoint-homogeneous; classification AUROC comparisons use the classification endpoint and are never mixed with the XAI endpoints (localization, sanity, faithfulness). Every image-unit saliency_paired comparison also registers `p_method`, never leaving the choice to SciPy's `auto`: `approx` is the explicit normal approximation for large cohorts (more than 20 pairs, e.g. n=498), `permutation` is the exhaustive 2^n sign-flip test on the tie-averaged signed ranks for small continuous cohorts (n<=20 non-zero differences, requires zero_method wilcox), and `mcnemar_exact` is the two-sided exact binomial on the discordant pairs of a binary 0/1 hit metric. Both template cohorts below are SIIM holdout cohorts larger than 20 images and the PTX-498 cohort is 498 pairs, so those image-unit comparisons register `approx`. The last two families are the patient-level templates: `uncertainty_unit` = patient plus `inputs.patient_manifest` (a frozen image_id/patient_id manifest) resamples patients instead of images, and the saliency comparison on that unit is CI-only (one mean difference per patient, cluster-bootstrap CI, no p-value or reject, so it registers neither `zero_method` nor `p_method`). Families cover E1 (SIIM holdout), E2 (VinDr: all 18,000 images, plus the 3,000-image official-test subset as a second comparison of the same prediction files), E3 (PTX-498 saliency localization) and E4 (CheXlocalize); the secondary E5 runs are outside the A↔B analysis and are not registered here. This example registers no gate: the authoritative B plan, including the H4-H/H4-L arm gates (B, F and localization gates at the fixed one-sided alpha = 0.025), is generated from naming rules by ptx3.report.plans.build_final_plan (`report plan`), so this template must not be read as the H4 registration.",
   "families": [
-    {
-      "name": "siim_k1_localization_iou_t050",
-      "correction": "bh",
-      "alpha": 0.05,
-      "endpoint_class": "localization",
-      "description": "K1: every GT-positive SIIM holdout image, decision independent. Paired IoU at threshold 0.50 (main fold rule).",
-      "comparisons": [
-        {
-          "id": "k1_iou_t050_resnet512_vs_densenet512",
-          "kind": "saliency_paired",
-          "endpoint_class": "localization",
-          "description": "PLACEHOLDER paths: replace with the two ID-keyed per-image saliency CSVs of this branch. p_method approx: the K1 holdout cohort is larger than 20 images, so the registered p-value is the explicit normal approximation on the signed ranks.",
-          "inputs": {
-            "a": "outputs/saliency/saliency_siim_holdout_resnet_512_main.csv",
-            "b": "outputs/saliency/saliency_siim_holdout_densenet_512_main.csv",
-            "metric_column": "iou",
-            "threshold": {
-              "column": "threshold",
-              "value": 0.5
-            }
-          },
-          "cohort": {
-            "description": "K1: the score CSV is keyed by exactly the GT-positive ImageId set, so no extra row filter is applied.",
-            "where": {}
-          },
-          "paired_difference": "b - a",
-          "zero_method": "wilcox",
-          "p_method": "approx",
-          "uncertainty_unit": "image",
-          "bootstrap": {
-            "n": 2000,
-            "seed": 42
-          }
-        },
-        {
-          "id": "k1_iou_t050_resnet512_vs_resnet768",
-          "kind": "saliency_paired",
-          "endpoint_class": "localization",
-          "description": "PLACEHOLDER paths: replace before locking. p_method approx: as above, the K1 holdout cohort is larger than 20 images.",
-          "inputs": {
-            "a": "outputs/saliency/saliency_siim_holdout_resnet_512_main.csv",
-            "b": "outputs/saliency/saliency_siim_holdout_resnet_768_main.csv",
-            "metric_column": "iou",
-            "threshold": {
-              "column": "threshold",
-              "value": 0.5
-            }
-          },
-          "cohort": {
-            "description": "K1: all GT-positive SIIM holdout images.",
-            "where": {}
-          },
-          "paired_difference": "b - a",
-          "zero_method": "wilcox",
-          "p_method": "approx",
-          "uncertainty_unit": "image",
-          "bootstrap": {
-            "n": 2000,
-            "seed": 42
-          }
-        }
-      ]
-    },
     {
       "name": "siim_classification_auroc",
       "correction": "bh",
@@ -223,7 +160,7 @@
           "id": "e4_xai_iou_t050_patient_level",
           "kind": "saliency_paired",
           "endpoint_class": "localization",
-          "description": "PLACEHOLDER paths: replace with the two ID-keyed per-image saliency CSVs of the CheXlocalize XAI cohort and with its frozen patient manifest (image_id, patient_id; csv + .sha256 + .record.json). uncertainty_unit patient: the per-image IoU differences are collapsed to one mean per patient, and the registered p-value and bootstrap run on those 15 patient values. p_method permutation: the patient cohort has at most 20 non-zero patient-mean differences.",
+          "description": "PLACEHOLDER paths: replace with the two ID-keyed per-image saliency CSVs of the CheXlocalize XAI cohort and with its frozen patient manifest (image_id, patient_id; csv + .sha256 + .record.json). uncertainty_unit patient: the per-image IoU differences are collapsed to one mean per patient and the estimate is the mean of those 15 patient values with a cluster-bootstrap CI. E4-XAI is descriptive: a patient-unit saliency_paired comparison registers no zero_method/p_method and carries no p-value or reject.",
           "inputs": {
             "a": "outputs/saliency/saliency_chexlocalize_xai_baseline_cv.csv",
             "b": "outputs/saliency/saliency_chexlocalize_xai_optimized_fd.csv",
@@ -239,8 +176,6 @@
             "where": {}
           },
           "paired_difference": "b - a",
-          "zero_method": "wilcox",
-          "p_method": "permutation",
           "uncertainty_unit": "patient",
           "bootstrap": {
             "n": 2000,

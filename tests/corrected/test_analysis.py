@@ -13,6 +13,7 @@ hand-computed BH. Each test names the module docstring entry of
 """
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -23,13 +24,17 @@ from sklearn.metrics import roc_auc_score
 
 from sharpness_matters.ptx.corrected.analysis import (
     OUTPUT_COLUMNS,
+    SALIENCY_GATE_KIND,
     SALIENCY_P_METHODS,
     align_by_id,
     benjamini_hochberg,
     bootstrap_auroc_diff_ci,
     bootstrap_auroc_diff_ci_clustered,
+    bootstrap_mean_draws,
     cluster_draw,
     delong_paired,
+    gate_decision,
+    holm,
     lock_plan,
     patient_blocks,
     plan_sha256,
@@ -133,6 +138,48 @@ def saliency_comparison(
     return comparison
 
 
+def gate_comparison(
+    comparison_id,
+    a="a.csv",
+    b="b.csv",
+    metric_column="iou",
+    threshold=0.5,
+    endpoint_class="sanity",
+    direction="superiority",
+    margin=0.0,
+    alpha=0.025,
+    where=None,
+    n_boot=39,
+    seed=7,
+    uncertainty_unit="image",
+    patient_manifest=None,
+    optional_arm=None,
+):
+    inputs = {
+        "a": a,
+        "b": b,
+        "metric_column": metric_column,
+        "threshold": {"column": "threshold", "value": threshold},
+    }
+    if patient_manifest is not None:
+        inputs["patient_manifest"] = patient_manifest
+    comparison = {
+        "id": comparison_id,
+        "kind": SALIENCY_GATE_KIND,
+        "endpoint_class": endpoint_class,
+        "inputs": inputs,
+        "cohort": {"where": {} if where is None else where},
+        "paired_difference": "b - a",
+        "gate": {"direction": direction, "margin": margin},
+        "alpha": alpha,
+        "uncertainty_unit": uncertainty_unit,
+        "bootstrap": {"n": n_boot, "seed": seed},
+    }
+    if optional_arm is not None:
+        comparison["optional_arm"] = optional_arm
+    return comparison
+
+
 def classification_comparison(
     comparison_id,
     a="a.csv",
@@ -165,15 +212,24 @@ def classification_comparison(
     }
 
 
-def family(name, comparisons, alpha=0.05, endpoint_class=None):
+def family(
+    name,
+    comparisons,
+    alpha=0.05,
+    endpoint_class=None,
+    correction="bh",
+    optional_arm=None,
+):
     payload = {
         "name": name,
-        "correction": "bh",
+        "correction": correction,
         "alpha": alpha,
         "comparisons": comparisons,
     }
     if endpoint_class is not None:
         payload["endpoint_class"] = endpoint_class
+    if optional_arm is not None:
+        payload["optional_arm"] = optional_arm
     return payload
 
 
@@ -205,7 +261,6 @@ def read_outputs(out_dir, family_name):
 def test_example_plan_validates():
     plan = validate_plan(json.loads(EXAMPLE_PLAN.read_text(encoding="utf-8")))
     assert [item["name"] for item in plan["families"]] == [
-        "siim_k1_localization_iou_t050",
         "siim_classification_auroc",
         "vindr_e2_classification_auroc",
         "ptx498_e3_localization_iou_t050",
@@ -213,7 +268,6 @@ def test_example_plan_validates():
         "chexlocalize_e4_classification_auroc_patient",
     ]
     assert [item["endpoint_class"] for item in plan["families"]] == [
-        "localization",
         "classification",
         "classification",
         "localization",
@@ -388,20 +442,17 @@ def test_example_plan_registers_a_p_method_per_comparison():
         item for item in comparisons if item["kind"] == "classification_auroc"
     ]
     assert saliency and classification
-    assert all(item["p_method"] in SALIENCY_P_METHODS for item in saliency)
-    # The example plan's two SIIM cohorts are large (>20 images): `approx`. The
-    # CheXlocalize XAI patient cohort has 15 patients, so the exhaustive sign-flip test
-    # is the registered one there.
-    assert {
-        item["p_method"]
-        for item in saliency
-        if item["uncertainty_unit"] == "image"
-    } == {"approx"}
-    assert {
-        item["p_method"]
-        for item in saliency
-        if item["uncertainty_unit"] == "patient"
-    } == {"permutation"}
+    image_saliency = [item for item in saliency if item["uncertainty_unit"] == "image"]
+    patient_saliency = [item for item in saliency if item["uncertainty_unit"] == "patient"]
+    assert all(item["p_method"] in SALIENCY_P_METHODS for item in image_saliency)
+    # The example plan's two SIIM cohorts are large (>20 images): `approx`.
+    assert {item["p_method"] for item in image_saliency} == {"approx"}
+    # E4-XAI is CI-only: a patient-unit saliency comparison registers no p-method.
+    assert patient_saliency
+    assert all(
+        item["p_method"] is None and item["zero_method"] is None
+        for item in patient_saliency
+    )
     # DeLong is the registered classification test; no p-value method is registered.
     assert all(item["p_method"] is None for item in classification)
 
@@ -549,8 +600,9 @@ def test_bh_applied_once_per_family_over_registered_comparisons(tmp_path):
     reject, adjusted, _, _ = multipletests(
         frame["p_raw"].to_numpy(), alpha=0.05, method="fdr_bh"
     )
-    assert frame["p_bh"].to_numpy() == pytest.approx(adjusted)
+    assert frame["p_adjusted"].to_numpy() == pytest.approx(adjusted)
     assert frame["reject"].tolist() == reject.tolist()
+    assert set(frame["correction_applied"]) == {"bh"}
 
 
 # --------------------------------------------------------------------------- saliency test
@@ -983,7 +1035,9 @@ def test_delong_identical_predictions_is_explicit(tmp_path):
     run_plan(plan, tmp_path / "out")
     frame, payload = read_outputs(tmp_path / "out", "f")
     assert frame["p_raw"].iloc[0] == 1.0
-    assert frame["p_bh"].iloc[0] == 1.0
+    assert frame["p_adjusted"].iloc[0] == 1.0
+    # A one-comparison family still says which correction produced p_adjusted.
+    assert frame["correction_applied"].iloc[0] == "bh"
     assert not bool(frame["reject"].iloc[0])
     assert payload["comparisons"][0]["delong_degenerate"] is True
 
@@ -1046,15 +1100,33 @@ def test_image_unit_rejects_patient_manifest():
         validate_plan({"plan_version": 1, "families": [family("f", [comparison])]})
 
 
-def test_patient_unit_rejects_mcnemar_exact():
-    comparison = saliency_comparison(
+def test_patient_unit_saliency_registers_no_p_method():
+    # E4-XAI is CI-only: neither a p-method nor a zero rule may be registered.
+    for key, value in (
+        ("p_method", "permutation"),
+        ("p_method", "mcnemar_exact"),
+        ("zero_method", "wilcox"),
+    ):
+        kwargs = {"zero_method": None, "p_method": None}
+        kwargs[key] = value
+        comparison = saliency_comparison(
+            "cmp",
+            uncertainty_unit="patient",
+            patient_manifest="patients.csv",
+            **kwargs,
+        )
+        with pytest.raises(ValueError, match="CI-only"):
+            validate_plan({"plan_version": 1, "families": [family("f", [comparison])]})
+
+    bare = saliency_comparison(
         "cmp",
-        p_method="mcnemar_exact",
         uncertainty_unit="patient",
         patient_manifest="patients.csv",
+        zero_method=None,
+        p_method=None,
     )
-    with pytest.raises(ValueError, match="mcnemar_exact"):
-        validate_plan({"plan_version": 1, "families": [family("f", [comparison])]})
+    plan = validate_plan({"plan_version": 1, "families": [family("f", [bare])]})
+    assert plan["families"][0]["comparisons"][0]["p_method"] is None
 
 
 def test_patient_manifest_hash_mismatch_raises_and_writes_nothing(tmp_path):
@@ -1095,7 +1167,8 @@ def test_patient_manifest_requires_image_and_patient_columns(tmp_path):
         "cmp",
         uncertainty_unit="patient",
         patient_manifest="patients.csv",
-        p_method="permutation",
+        zero_method=None,
+        p_method=None,
     )
     plan = locked_plan(tmp_path, [family("f", [comparison])])
     with pytest.raises(RuntimeError, match=r"missing column\(s\) \['patient_id'\]"):
@@ -1315,7 +1388,8 @@ def test_patient_manifest_is_recorded_as_an_absolute_resolved_path(tmp_path, mon
         "cmp",
         uncertainty_unit="patient",
         patient_manifest="patients.csv",
-        p_method="permutation",
+        zero_method=None,
+        p_method=None,
     )
     write_plan(tmp_path, [family("f", [comparison])])
     monkeypatch.chdir(tmp_path)
@@ -1359,7 +1433,8 @@ def test_saliency_patient_collapse_uses_patient_mean_differences(tmp_path):
         "cmp",
         uncertainty_unit="patient",
         patient_manifest="patients.csv",
-        p_method="permutation",
+        zero_method=None,
+        p_method=None,
         n_boot=300,
     )
     plan = locked_plan(tmp_path, [family("f", [comparison])])
@@ -1373,16 +1448,20 @@ def test_saliency_patient_collapse_uses_patient_mean_differences(tmp_path):
     assert record["max_images_per_patient"] == 2
     assert record["estimate"] == pytest.approx(1.0 / 6.0)
     assert record["estimate"] != pytest.approx(0.125)
-    # Patient-level signed ranks: the 0.0 patient difference is dropped (wilcox), the
-    # two 0.25 values tie at rank 1.5 -> 2 of the 4 sign patterns are at least as extreme.
-    assert record["p_raw"] == 0.5
-    assert record["statistic"] == 0.0
+    # E4-XAI is CI-only: the patient-mean estimate and its cluster-bootstrap CI, with no
+    # signed-rank/permutation test, no p-value and no reject. The zero/tie counts of the
+    # patient values stay descriptive (the 0.0 patient difference; two tied 0.25 values).
+    assert record["p_raw"] is None and record["statistic"] is None
+    assert record["p_adjusted"] is None and record["reject"] is None
+    assert record["correction_applied"] == "none"
+    assert record["p_method"] is None and record["zero_method"] is None
     assert record["n_zero_diffs"] == 1
     assert record["n_ties"] == 2
     assert record["tie_quantity"] == "patient-mean |b - a| (non-zero)"
-    assert record["p_clustering_aware"] is True
+    assert record["p_clustering_aware"] is None
     assert record["ci_low"] <= record["estimate"] <= record["ci_high"]
     assert frame["n"].iloc[0] == 3
+    assert frame["p_raw"].isna().all() and frame["reject"].isna().all()
 
 
 def test_example_plan_registers_a_patient_unit_comparison_per_kind():
@@ -1400,3 +1479,691 @@ def test_example_plan_registers_a_patient_unit_comparison_per_kind():
         for item in comparisons
         if item["uncertainty_unit"] == "image"
     )
+
+
+# --------------------------------------------------------------------------- gate (A1/A2)
+
+
+def test_gate_decision_small_b_hand_computed():
+    # B = 39, alpha = 0.025: K = floor(0.025 * 40 - 1) = 0, so L is the smallest draw.
+    draws = np.full(39, 0.5)
+    result = gate_decision(draws, margin=0.1, alpha=0.025, direction="superiority")
+    assert result["B"] == 39
+    assert result["p_gate"] == pytest.approx(1.0 / 40.0)
+    assert result["lower_bound"] == pytest.approx(0.5)
+    assert result["decision"] == "pass"
+
+    # Equality counts as `Delta* <= margin`: one draw at 0.0 with margin 0.0 and
+    # B = 39 gives c = 1, p = 2/40 = 0.05 > 0.025 and L = 0.0 not > 0.0 -> fail.
+    draws = np.full(39, 0.5)
+    draws[0] = 0.0
+    result = gate_decision(draws, margin=0.0, alpha=0.025, direction="superiority")
+    assert result["p_gate"] == pytest.approx(2.0 / 40.0)
+    assert result["lower_bound"] == pytest.approx(0.0)
+    assert result["decision"] == "fail"
+    # The two-sided CI uses the same order statistic as the lower bound on the left.
+    assert result["ci_low"] == result["lower_bound"]
+    assert result["ci_high"] == pytest.approx(np.max(draws))
+
+
+def test_gate_decision_uses_the_alpha_order_statistic():
+    # B = 199, alpha = 0.025: K = floor(0.025 * 200 - 1) = 4 and L is the 5th smallest.
+    draws = np.arange(199, dtype=float) / 1000.0
+    result = gate_decision(draws, margin=0.002, alpha=0.025, direction="superiority")
+    assert result["p_gate"] == pytest.approx(4.0 / 200.0)
+    assert result["lower_bound"] == pytest.approx(0.004)
+    assert result["decision"] == "pass"
+    # A negative margin on the same draws: no draw is below it, L stays > margin.
+    below = gate_decision(draws, margin=-0.001, alpha=0.025, direction="superiority")
+    assert below["p_gate"] == pytest.approx(1.0 / 200.0)
+    assert below["lower_bound"] == pytest.approx(0.004)
+    assert below["decision"] == "pass"
+
+
+def test_gate_p_gate_is_plus_one_and_matches_lower_bound():
+    rng = np.random.default_rng(20261202)
+    for _ in range(200):
+        b = int(rng.integers(39, 260))
+        draws = rng.normal(loc=0.0, scale=1.0, size=b)
+        margin = float(rng.normal(loc=0.0, scale=0.5))
+        result = gate_decision(draws, margin, 0.025, "non_inferiority")
+        count = int(np.count_nonzero(draws <= margin))
+        assert result["p_gate"] == pytest.approx((1 + count) / (b + 1))
+        k_minus = math.floor(0.025 * (b + 1) - 1)
+        assert result["lower_bound"] == np.sort(draws)[k_minus]
+        assert result["ci_low"] == result["lower_bound"]
+        assert result["ci_high"] == np.sort(draws)[b - k_minus - 1]
+        assert (result["p_gate"] <= 0.025) == (result["lower_bound"] > margin)
+        assert result["decision"] == (
+            "pass" if result["p_gate"] <= 0.025 else "fail"
+        )
+
+
+def test_gate_b_too_small_raises():
+    with pytest.raises(ValueError, match="too small for alpha"):
+        gate_decision(np.zeros(38), margin=0.0, alpha=0.025, direction="superiority")
+    comparison = gate_comparison("cmp", n_boot=38)
+    with pytest.raises(ValueError, match="too small for alpha"):
+        validate_plan(
+            {
+                "plan_version": 1,
+                "families": [family("f", [comparison], alpha=0.025)],
+            }
+        )
+    # B = 39 is the smallest admissible sample for alpha = 0.025.
+    plan = validate_plan(
+        {
+            "plan_version": 1,
+            "families": [
+                family(
+                    "f",
+                    [gate_comparison("ok", n_boot=39)],
+                    alpha=0.025,
+                )
+            ],
+        }
+    )
+    assert plan["families"][0]["comparisons"][0]["bootstrap"]["n"] == 39
+
+
+def test_gate_bootstrap_is_deterministic_for_the_registered_seed():
+    differences = np.array([-0.5, 0.0, 0.25, 0.75, 1.0])
+    first = bootstrap_mean_draws(differences, 64, seed=11)
+    second = bootstrap_mean_draws(differences, 64, seed=11)
+    other = bootstrap_mean_draws(differences, 64, seed=12)
+    assert np.array_equal(first, second)
+    assert not np.array_equal(first, other)
+    assert first.size == 64
+
+
+def test_gate_plan_records_gate_fields_and_decision_reject(tmp_path):
+    write_paired_differences(tmp_path, [0.5] * 5)
+    comparison = gate_comparison(
+        "cmp", margin=0.0, direction="superiority", n_boot=39, seed=3
+    )
+    plan = locked_plan(
+        tmp_path,
+        [family("gate", [comparison], alpha=0.025, endpoint_class="sanity")],
+    )
+    run_plan(plan, tmp_path / "out")
+    frame, payload = read_outputs(tmp_path / "out", "gate")
+    record = payload["comparisons"][0]
+
+    assert record["kind"] == SALIENCY_GATE_KIND
+    assert record["status"] == "tested"
+    assert record["p_gate"] == pytest.approx(1.0 / 40.0)
+    assert record["p_raw"] == record["p_gate"]
+    assert record["lower_bound"] == pytest.approx(0.5)
+    assert record["margin"] == 0.0 and record["direction"] == "superiority"
+    assert record["alpha"] == 0.025 and record["B"] == 39
+    assert record["decision"] == "pass"
+    assert record["estimate"] == pytest.approx(0.5)
+    assert record["n"] == record["n_images"] == 5
+    assert record["ci_low"] == record["ci_high"] == pytest.approx(0.5)
+    # A gate family applies no correction: `p_adjusted` stays null and `reject` repeats the
+    # gate decision at its own alpha.
+    assert record["p_adjusted"] is None and record["reject"] is True
+    assert record["correction_applied"] == "none"
+    assert pd.isna(frame["p_adjusted"].iloc[0]) and bool(frame["reject"].iloc[0]) is True
+    assert frame["correction_applied"].tolist() == ["none"]
+    assert frame["status"].tolist() == ["tested"]
+
+
+def test_gate_reject_follows_gate_decision_not_family_correction(monkeypatch):
+    # ReviewGateCost regression: family alpha 0.05 and p_gate 0.03 would make BH reject
+    # while the fixed-arm gate decision at alpha 0.025 is "fail". The gate reject must
+    # never be re-levelled by the family correction.
+    from sharpness_matters.ptx.corrected import analysis as analysis_module
+
+    fake = {
+        "a": (0.03, "fail"),
+        "b": (0.01, "pass"),
+    }
+
+    def fake_comparison(comparison, plan_dir):
+        p_value, decision = fake[comparison["id"]]
+        return {
+            "comparison_id": comparison["id"],
+            "kind": SALIENCY_GATE_KIND,
+            "status": "tested",
+            "p_raw": p_value,
+            "decision": decision,
+        }
+
+    monkeypatch.setattr(analysis_module, "compute_comparison", fake_comparison)
+    family_payload = {
+        "name": "gate",
+        "correction": "bh",
+        "alpha": 0.05,
+        "comparisons": [{"id": "a"}, {"id": "b"}],
+    }
+    records = analysis_module.compute_family(family_payload, Path("."))
+
+    assert records[0]["decision"] == "fail"
+    assert records[0]["reject"] is False  # BH at alpha 0.05 would have rejected it
+    assert records[1]["decision"] == "pass"
+    assert records[1]["reject"] is True
+    assert all(record["p_adjusted"] is None for record in records)
+
+
+def test_gate_bootstrap_defaults_to_10000():
+    comparison = gate_comparison("cmp")
+    del comparison["bootstrap"]["n"]
+    plan = validate_plan(
+        {
+            "plan_version": 1,
+            "families": [family("f", [comparison], alpha=0.025)],
+        }
+    )
+    assert plan["families"][0]["comparisons"][0]["bootstrap"]["n"] == 10000
+
+
+def test_gate_rejects_patient_unit():
+    comparison = gate_comparison(
+        "cmp",
+        uncertainty_unit="patient",
+        patient_manifest="patients.csv",
+    )
+    with pytest.raises(ValueError, match="image unit only"):
+        validate_plan({"plan_version": 1, "families": [family("f", [comparison])]})
+
+
+def test_gate_alpha_defaults_to_025_and_explicit_value_is_kept():
+    defaulted = validate_plan(
+        {"plan_version": 1, "families": [family("f", [gate_comparison("cmp")], alpha=0.05)]}
+    )
+    assert defaulted["families"][0]["comparisons"][0]["alpha"] == 0.025
+    explicit = validate_plan(
+        {
+            "plan_version": 1,
+            "families": [
+                family(
+                    "f",
+                    [gate_comparison("cmp", alpha=0.01, n_boot=100)],
+                    alpha=0.05,
+                    correction="holm",
+                )
+            ],
+        }
+    )
+    assert explicit["families"][0]["comparisons"][0]["alpha"] == 0.01
+    assert explicit["families"][0]["correction"] == "holm"
+
+
+def test_gate_requires_its_own_family():
+    plan = {
+        "plan_version": 1,
+        "families": [
+            family(
+                "f",
+                [gate_comparison("cmp"), saliency_comparison("loc", endpoint_class="sanity")],
+                alpha=0.025,
+            )
+        ],
+    }
+    with pytest.raises(ValueError, match="own family"):
+        validate_plan(plan)
+
+
+# --------------------------------------------------------------------------- holm
+
+
+def test_holm_matches_hand_computation_and_differs_from_bh():
+    reject, adjusted = holm([0.01, 0.04, 0.03, 0.20], 0.05)
+    assert reject == [True, False, False, False]
+    assert adjusted == pytest.approx([0.04, 0.09, 0.09, 0.20])
+
+    bh_reject, bh_adjusted = benjamini_hochberg([0.01, 0.04, 0.03, 0.20], 0.05)
+    assert bh_reject == [True, False, False, False]
+    assert bh_adjusted == pytest.approx([0.04, 0.16 / 3.0, 0.16 / 3.0, 0.20])
+    assert adjusted != pytest.approx(bh_adjusted)
+
+
+# --------------------------------------------------------------------------- optional arm
+
+
+def test_optional_arm_missing_input_is_not_tested(tmp_path):
+    write_saliency(tmp_path / "a.csv", ["i1", "i2"], [0.2, 0.3])
+    write_saliency(tmp_path / "b.csv", ["i1", "i2"], [0.25, 0.35])
+    comparisons = [
+        saliency_comparison("present", a="a.csv", b="b.csv"),
+        saliency_comparison("missing", a="a.csv", b="absent.csv"),
+    ]
+    plan = locked_plan(
+        tmp_path,
+        [family("f", comparisons, alpha=0.05, optional_arm=True)],
+        name="optional.json",
+    )
+    run_plan(plan, tmp_path / "out_optional")
+    frame, payload = read_outputs(tmp_path / "out_optional", "f")
+
+    assert len(frame) == 2
+    assert frame["status"].tolist() == ["tested", "not_tested"]
+    missing = payload["comparisons"][1]
+    assert missing["comparison_id"] == "missing"
+    assert missing["status"] == "not_tested"
+    assert "input b not found" in missing["reason"]
+    assert missing["n"] is None and missing["p_raw"] is None
+    assert missing["p_adjusted"] is None and missing["reject"] is None
+    assert missing["correction_applied"] == "bh"
+    assert pd.isna(frame.loc[1, "p_raw"])
+    # The correction runs over the registered family (two hypotheses): the comparison
+    # that was not run enters with p = 1, so the tested one is adjusted for two.
+    tested = payload["comparisons"][0]
+    assert tested["status"] == "tested"
+    assert tested["p_adjusted"] == pytest.approx(min(1.0, 2.0 * tested["p_raw"]))
+
+    # Without the optional-arm flag the same family raises and writes nothing.
+    strict = locked_plan(
+        tmp_path,
+        [family("f", comparisons, alpha=0.05)],
+        name="strict.json",
+    )
+    with pytest.raises(RuntimeError, match="input b not found"):
+        run_plan(strict, tmp_path / "out_strict")
+    assert not (tmp_path / "out_strict").exists()
+
+
+def test_optional_gate_arm_records_not_tested(tmp_path):
+    write_saliency(tmp_path / "a.csv", ["i1", "i2"], [0.2, 0.3])
+    comparison = gate_comparison("cmp", a="a.csv", b="absent.csv")
+    plan = locked_plan(
+        tmp_path,
+        [
+            family(
+                "gate",
+                [comparison],
+                alpha=0.025,
+                endpoint_class="sanity",
+                optional_arm=True,
+            )
+        ],
+    )
+    run_plan(plan, tmp_path / "out")
+    frame, payload = read_outputs(tmp_path / "out", "gate")
+    record = payload["comparisons"][0]
+
+    assert record["status"] == "not_tested"
+    assert "input b not found" in record["reason"]
+    assert "p_gate" not in record and "decision" not in record
+    assert record["reject"] is None
+    assert record["correction_applied"] == "none"
+    assert pd.isna(frame["p_gate"].iloc[0])
+    assert pd.isna(frame["decision"].iloc[0])
+    assert pd.isna(frame["reject"].iloc[0])
+
+
+def test_example_plan_registers_no_gate_and_no_iou_inference_family():
+    # The authoritative H4-H/H4-L gate registration is generated by
+    # ptx3.report.plans.build_final_plan, not by this schema template: the template must
+    # not carry a hand-written H4 gate example (it was removed as wrong).
+    plan = validate_plan(json.loads(EXAMPLE_PLAN.read_text(encoding="utf-8")))
+    assert not any(
+        item["name"] == "siim_k1_localization_iou_t050" for item in plan["families"]
+    )
+    gates = [
+        comparison
+        for registered_family in plan["families"]
+        for comparison in registered_family["comparisons"]
+        if comparison["kind"] == SALIENCY_GATE_KIND
+    ]
+    assert gates == []
+    assert "ptx3.report.plans.build_final_plan" in plan["description"]
+
+
+# --------------------------------------------------------------------------- arms, gating, families
+
+
+def _gate_pair(tmp_path, stem, deltas, base=0.5):
+    ids = [f"i{index}" for index in range(len(deltas))]
+    write_saliency(tmp_path / f"{stem}_a.csv", ids, [base] * len(deltas))
+    write_saliency(
+        tmp_path / f"{stem}_b.csv", ids, [base + delta for delta in deltas]
+    )
+    return f"{stem}_a.csv", f"{stem}_b.csv"
+
+
+def _arm_gate(tmp_path, stem, deltas, arm="H", margin=0.0, optional=False, requires=None):
+    a, b = _gate_pair(tmp_path, stem, deltas)
+    comparison = gate_comparison(
+        f"{stem}_gate", a=a, b=b, margin=margin, endpoint_class="localization"
+    )
+    comparison["arm"] = arm
+    if requires is not None:
+        comparison["requires"] = requires
+    return family(
+        f"{stem}_family",
+        [comparison],
+        alpha=0.025,
+        endpoint_class="localization",
+        optional_arm=True if optional else None,
+    )
+
+
+def test_arm_p_is_the_max_gate_p_and_the_arm_needs_every_gate(tmp_path):
+    passing = _arm_gate(tmp_path, "g1", [0.25, 0.5, 0.25, 0.5])
+    failing = _arm_gate(tmp_path, "g2", [-0.25, -0.5, -0.25, -0.5])
+    other_arm = _arm_gate(tmp_path, "g3", [0.25, 0.5, 0.25, 0.5], arm="L")
+    plan = locked_plan(tmp_path, [passing, failing, other_arm])
+    result = run_plan(plan, tmp_path / "out")
+
+    payload = json.loads((tmp_path / "out" / "arms.json").read_text(encoding="utf-8"))
+    assert payload["correction_between_arms"] == "none"
+    arms = {item["arm"]: item for item in payload["arms"]}
+    assert set(arms) == {"H", "L"}
+    # H = one passing gate and one failing gate: p_arm is the larger p, the arm fails.
+    h_arm = arms["H"]
+    gate_ps = [gate["p_gate"] for gate in h_arm["gates"]]
+    assert h_arm["status"] == "tested" and h_arm["n_gates"] == 2
+    assert h_arm["p_arm"] == max(gate_ps) == pytest.approx(1.0)
+    assert h_arm["decision"] == "fail"
+    # The arm level is the gates' own 0.025: no correction between H and L.
+    assert h_arm["alpha"] == 0.025
+    assert arms["L"]["decision"] == "pass"
+    assert arms["L"]["p_arm"] <= 0.025
+    # Kapi S is not registered (A3 open): the result is explicitly conditional on it.
+    for item in arms.values():
+        assert item["conditional_on_s"] is True
+        assert item["s_gate"]["registered"] is False
+    frame = pd.read_csv(tmp_path / "out" / "arms.csv")
+    assert set(frame["arm"]) == {"H", "L"}
+    assert result["arms"]["json"].endswith("arms.json")
+
+    # The arm files are write-once like every other output.
+    with pytest.raises(RuntimeError, match="refusing to overwrite"):
+        run_plan(plan, tmp_path / "out")
+
+
+def test_arm_is_not_a_pass_when_a_gate_was_not_run(tmp_path):
+    passing = _arm_gate(tmp_path, "g1", [0.25, 0.5, 0.25, 0.5], optional=True)
+    missing = _arm_gate(tmp_path, "g2", [0.25, 0.5, 0.25, 0.5], optional=True)
+    (tmp_path / "g2_b.csv").unlink()
+    plan = locked_plan(tmp_path, [passing, missing])
+    run_plan(plan, tmp_path / "out")
+    arm = json.loads((tmp_path / "out" / "arms.json").read_text(encoding="utf-8"))[
+        "arms"
+    ][0]
+    assert arm["status"] == "not_tested"
+    assert arm["decision"] is None and arm["p_arm"] is None
+    assert arm["n_tested"] == 1 and arm["n_gates"] == 2
+
+
+def _status_requirement(tmp_path, payload, name="summary.json"):
+    path = tmp_path / name
+    if payload is not None:
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    return [
+        {"file": name, "key": "h_identity", "pass": ["ok"]},
+        {
+            "file": name,
+            "key": "cohorts.ptx498.divergence.status",
+            "pass": ["uygulanabilir"],
+            "not_applicable": ["uygulanamaz"],
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload, status",
+    [
+        (
+            {
+                "h_identity": "ok",
+                "cohorts": {"ptx498": {"divergence": {"status": "uygulanabilir"}}},
+            },
+            "tested",
+        ),
+        # f lower bound 0: H4-H is "uygulanamaz", kept apart from "not tested".
+        (
+            {
+                "h_identity": "ok",
+                "cohorts": {"ptx498": {"divergence": {"status": "uygulanamaz"}}},
+            },
+            "not_applicable",
+        ),
+        # Failed identity: the HiResCAM CSV may exist, but H4-H is not tested.
+        (
+            {
+                "h_identity": "not_tested",
+                "cohorts": {"ptx498": {"divergence": {"status": "sınanmadı"}}},
+            },
+            "not_tested",
+        ),
+        # Unknown value, missing key and missing file all fail closed.
+        (
+            {"h_identity": "ok", "cohorts": {"ptx498": {"divergence": {"status": "?"}}}},
+            "not_tested",
+        ),
+        ({"h_identity": "ok"}, "not_tested"),
+        (None, "not_tested"),
+    ],
+)
+def test_h_gate_requires_identity_and_divergence_status(tmp_path, payload, status):
+    requires = _status_requirement(tmp_path, payload)
+    gate = _arm_gate(
+        tmp_path, "h", [0.25, 0.5, 0.25, 0.5], optional=True, requires=requires
+    )
+    plan = locked_plan(tmp_path, [gate])
+    run_plan(plan, tmp_path / "out")
+    frame, payload_out = read_outputs(tmp_path / "out", "h_family")
+    record = payload_out["comparisons"][0]
+    # The H CSV pair exists in every case: only the registered status decides.
+    assert (tmp_path / "h_b.csv").is_file()
+    assert record["status"] == status
+    assert frame["status"].iloc[0] == status
+    if status == "tested":
+        assert record["decision"] == "pass"
+    else:
+        assert record["reject"] is None and record["p_raw"] is None
+        assert pd.isna(frame["decision"].iloc[0])
+        assert record["reason"]
+    arm = json.loads((tmp_path / "out" / "arms.json").read_text(encoding="utf-8"))[
+        "arms"
+    ][0]
+    assert arm["status"] == status
+
+
+def test_arm_requires_and_reserved_name_validation():
+    gate = gate_comparison("g", endpoint_class="localization")
+    gate["arm"] = "H"
+    gate["requires"] = [{"file": "s.json", "key": "h_identity", "pass": ["ok"]}]
+    with pytest.raises(ValueError, match="needs optional_arm"):
+        validate_plan(
+            {"plan_version": 1, "families": [family("f", [gate], alpha=0.025)]}
+        )
+    validate_plan(
+        {
+            "plan_version": 1,
+            "families": [family("f", [gate], alpha=0.025, optional_arm=True)],
+        }
+    )
+
+    paired = saliency_comparison("p")
+    paired["arm"] = "H"
+    with pytest.raises(ValueError, match="belongs to saliency_gate"):
+        validate_plan({"plan_version": 1, "families": [family("f", [paired])]})
+
+    overlap = gate_comparison("g2", endpoint_class="localization")
+    overlap["requires"] = [
+        {"file": "s.json", "key": "a.b", "pass": ["x"], "not_applicable": ["x"]}
+    ]
+    with pytest.raises(ValueError, match="both pass and not_applicable"):
+        validate_plan(
+            {
+                "plan_version": 1,
+                "families": [family("f", [overlap], alpha=0.025, optional_arm=True)],
+            }
+        )
+
+    with pytest.raises(ValueError, match="reserved"):
+        validate_plan(
+            {
+                "plan_version": 1,
+                "families": [family("arms", [saliency_comparison("c")])],
+            }
+        )
+
+
+def test_patient_saliency_is_ci_only_and_outside_the_holm_family(tmp_path):
+    write_saliency(tmp_path / "a.csv", ["i1", "i2", "i3"], [0.2, 0.3, 0.4])
+    write_saliency(tmp_path / "b.csv", ["i1", "i2", "i3"], [0.3, 0.45, 0.5])
+    write_patient_manifest(tmp_path / "patients.csv", ["i1", "i2", "i3"], ["p1", "p2", "p3"])
+    image = saliency_comparison("image_cmp", a="a.csv", b="b.csv")
+    patient = saliency_comparison(
+        "patient_cmp",
+        uncertainty_unit="patient",
+        patient_manifest="patients.csv",
+        zero_method=None,
+        p_method=None,
+    )
+    plan = locked_plan(
+        tmp_path, [family("f", [image, patient], correction="holm")]
+    )
+    run_plan(plan, tmp_path / "out")
+    frame, payload = read_outputs(tmp_path / "out", "f")
+    records = {item["comparison_id"]: item for item in payload["comparisons"]}
+    # The CI-only comparison does not count towards the Holm family size.
+    assert records["image_cmp"]["p_adjusted"] == pytest.approx(records["image_cmp"]["p_raw"])
+    assert records["image_cmp"]["correction_applied"] == "holm"
+    assert records["patient_cmp"]["p_raw"] is None
+    assert records["patient_cmp"]["p_adjusted"] is None and records["patient_cmp"]["reject"] is None
+    assert records["patient_cmp"]["correction_applied"] == "none"
+    assert records["patient_cmp"]["ci_low"] <= records["patient_cmp"]["estimate"]
+
+
+def _secondary(comparison_id, metric_endpoint, a, b):
+    return saliency_comparison(
+        comparison_id, a=a, b=b, endpoint_class=metric_endpoint
+    )
+
+
+def test_xai_secondary_is_one_holm_family_over_the_xai_classes(tmp_path):
+    write_saliency(tmp_path / "a.csv", ["i1", "i2", "i3", "i4"], [0.2, 0.3, 0.4, 0.5])
+    write_saliency(tmp_path / "b.csv", ["i1", "i2", "i3", "i4"], [0.3, 0.45, 0.5, 0.7])
+    write_saliency(tmp_path / "c.csv", ["i1", "i2", "i3", "i4"], [0.25, 0.3, 0.45, 0.5])
+    comparisons = [
+        _secondary("loc_hit", "localization", "a.csv", "b.csv"),
+        _secondary("faith_del", "faithfulness", "a.csv", "c.csv"),
+    ]
+    plan = locked_plan(
+        tmp_path,
+        [
+            family(
+                "xai_sec",
+                comparisons,
+                alpha=0.05,
+                endpoint_class="xai_secondary",
+                correction="holm",
+            )
+        ],
+    )
+    run_plan(plan, tmp_path / "out")
+    frame, payload = read_outputs(tmp_path / "out", "xai_sec")
+    assert payload["endpoint_class"] == "xai_secondary"
+    raw = frame["p_raw"].tolist()
+    expected_reject, expected_adjusted = holm(raw, 0.05)
+    # One family: Holm runs once over both metrics (two different endpoint classes).
+    assert frame["p_adjusted"].tolist() == pytest.approx(expected_adjusted)
+    assert frame["reject"].tolist() == expected_reject
+    assert set(frame["endpoint_class"]) == {"localization", "faithfulness"}
+
+    # The mixed family is only allowed under the explicit declaration.
+    with pytest.raises(ValueError, match="must not mix endpoint classes"):
+        validate_plan({"plan_version": 1, "families": [family("f", comparisons)]})
+    # ...and never with a gate or a classification test.
+    gate = gate_comparison("g", endpoint_class="localization")
+    with pytest.raises(ValueError, match="xai_secondary"):
+        validate_plan(
+            {
+                "plan_version": 1,
+                "families": [
+                    family(
+                        "f", [gate], alpha=0.05, endpoint_class="xai_secondary"
+                    )
+                ],
+            }
+        )
+    with pytest.raises(ValueError, match="xai_secondary"):
+        validate_plan(
+            {
+                "plan_version": 1,
+                "families": [
+                    family(
+                        "f",
+                        [classification_comparison("auroc")],
+                        endpoint_class="xai_secondary",
+                    )
+                ],
+            }
+        )
+
+
+def test_a_comparison_that_was_not_run_keeps_the_preregistered_holm_size(tmp_path):
+    write_saliency(tmp_path / "a.csv", ["i1", "i2", "i3", "i4"], [0.2, 0.3, 0.4, 0.5])
+    write_saliency(tmp_path / "b.csv", ["i1", "i2", "i3", "i4"], [0.3, 0.45, 0.5, 0.7])
+    present = _secondary("present", "localization", "a.csv", "b.csv")
+    absent = _secondary("absent", "faithfulness", "a.csv", "gone.csv")
+    absent["optional_arm"] = True
+    plan = locked_plan(
+        tmp_path,
+        [
+            family(
+                "xai_sec",
+                [present, absent],
+                alpha=0.05,
+                endpoint_class="xai_secondary",
+                correction="holm",
+            )
+        ],
+    )
+    run_plan(plan, tmp_path / "out")
+    _, payload = read_outputs(tmp_path / "out", "xai_sec")
+    records = {item["comparison_id"]: item for item in payload["comparisons"]}
+    # The family was registered with two tests, so the tested one is adjusted for two
+    # (the absent H-style comparison enters with p = 1), never for one.
+    assert records["present"]["p_adjusted"] == pytest.approx(
+        min(1.0, 2.0 * records["present"]["p_raw"])
+    )
+    assert records["absent"]["status"] == "not_tested"
+    assert records["absent"]["p_adjusted"] is None
+
+
+def test_gates_of_one_arm_must_register_one_alpha_and_nothing_is_written(tmp_path):
+    first = _arm_gate(tmp_path, "g1", [0.25, 0.5, 0.25, 0.5])
+    second = _arm_gate(tmp_path, "g2", [0.25, 0.5, 0.25, 0.5])
+    second["comparisons"][0]["alpha"] = 0.05
+    plan = {"plan_version": 1, "families": [first, second]}
+    with pytest.raises(ValueError, match="one alpha"):
+        validate_plan(plan)
+
+    # A plan that sneaks past lock (hash written by hand) is still refused by run_plan,
+    # and no output directory or file exists afterwards, so a retry is possible.
+    path = write_plan(tmp_path, [first, second])
+    hash_path = Path(str(path) + ".sha256")
+    hash_path.write_text(sha256_file(path) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="one alpha"):
+        run_plan(path, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+    # Different arms may differ: the alpha is per arm, never shared between arms.
+    other = _arm_gate(tmp_path, "g3", [0.25, 0.5, 0.25, 0.5], arm="L")
+    other["comparisons"][0]["alpha"] = 0.05
+    validate_plan({"plan_version": 1, "families": [first, other]})
+
+
+def test_arm_failure_after_compute_never_leaves_partial_outputs(tmp_path, monkeypatch):
+    import sharpness_matters.ptx.corrected.analysis as analysis_module
+
+    plan = locked_plan(tmp_path, [_arm_gate(tmp_path, "g1", [0.25, 0.5, 0.25, 0.5])])
+
+    def explode(computed):
+        raise RuntimeError("arm aggregation failed")
+
+    monkeypatch.setattr(analysis_module, "compute_arms", explode)
+    with pytest.raises(RuntimeError, match="arm aggregation failed"):
+        run_plan(plan, tmp_path / "out")
+    # The arms are computed before the first family file is written.
+    assert not (tmp_path / "out").exists()
+    monkeypatch.undo()
+    run_plan(plan, tmp_path / "out")
+    assert (tmp_path / "out" / "arms.json").is_file()

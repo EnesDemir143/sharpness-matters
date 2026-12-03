@@ -16,12 +16,14 @@
 #   ::test_registered_zero_method_is_used
 # B (PTX-22 / Section 8.2): current -> the classification code applied BH inside each
 #   model x dataset block of 15 tests while the saliency code pooled both models into 30
-#   tests, so the family boundary was an accident of the call site. Problem -> `p_bh`
-#   depended on which comparisons happened to share a loop, and a missing input shrank
-#   the family silently. New -> the family is declared in the plan (`families[].name`,
-#   its exact comparison list, `correction: "bh"`, `alpha`); `multipletests(method=
-#   "fdr_bh")` runs once per family over exactly those comparisons, and any comparison
-#   that cannot be computed raises before anything is written.
+#   tests, so the family boundary was an accident of the call site. Problem -> the
+#   adjusted p-value depended on which comparisons happened to share a loop, and a
+#   missing input shrank the family silently. New -> the family is declared in the plan
+#   (`families[].name`, its exact comparison list, `correction: "bh"|"holm"`, `alpha`);
+#   `multipletests` runs once per family over exactly those comparisons and the outputs
+#   carry `p_adjusted` together with the `correction_applied` label ("bh", "holm" or
+#   "none"), so a reader never has to guess which method produced the number; any
+#   comparison that cannot be computed raises before anything is written.
 #   check: ::test_bh_matches_hand_computation,
 #   ::test_missing_input_raises_and_writes_nothing
 # B (PTX-11 / Section 8.3): current -> precision/coverage/IoU were pooled as "explanation
@@ -89,16 +91,18 @@ Plan schema (JSON, all keys validated; unknown keys are errors):
       "description": str,                     # optional
       "created_utc": str,                     # optional
       "families": [
-        {"name": str, "correction": "bh", "alpha": float,
-         "endpoint_class": str,              # optional; must match the comparisons
+        {"name": str, "correction": "bh" | "holm", "alpha": float,
+         "endpoint_class": str,              # optional; must match the comparisons, or
+                                             # "xai_secondary" (see below)
          "description": str,                 # optional
+         "optional_arm": bool,               # optional; missing inputs -> not_tested
          "comparisons": [
            {"id": str,
-            "kind": "saliency_paired" | "classification_auroc",
+            "kind": "saliency_paired" | "saliency_gate" | "classification_auroc",
             "endpoint_class": "classification" | "localization" | "sanity" | "faithfulness",
             "description": str,              # optional
             "inputs": {"a": path, "b": path,
-                       # saliency_paired only, required:
+                       # saliency_paired/saliency_gate only, required:
                        "metric_column": str,
                        "threshold": {"column": str, "value": number},
                        # classification_auroc only, optional:
@@ -116,8 +120,17 @@ Plan schema (JSON, all keys validated; unknown keys are errors):
             "paired_difference": "b - a",
             "zero_method": "wilcox" | "pratt" | "zsplit",  # saliency only, required
             "p_method": "permutation" | "approx" | "mcnemar_exact",  # saliency only, required
+            "gate": {"direction": "superiority" | "non_inferiority",
+                     "margin": number},       # saliency_gate only, required
+            "alpha": 0.025,                   # saliency_gate; default 0.025, one-sided
+            "optional_arm": bool,             # optional; per-comparison skip rule
+            "arm": str,                       # saliency_gate only, optional arm label
+            "requires": [{"file": path,       # optional (needs optional_arm): JSON status
+                          "key": "a.b.c",     # file, dotted key, values that let the
+                          "pass": [str],      # comparison run, and values that record it
+                          "not_applicable": [str]}],  # as not_applicable
             "uncertainty_unit": "image" | "patient",
-            "bootstrap": {"n": int, "seed": int}}
+            "bootstrap": {"n": int, "seed": int}}  # n defaults to 10000 for a gate
          ]}
       ]
     }
@@ -132,10 +145,53 @@ bootstrap resamples patients (all images of a drawn patient are kept), and the r
 carries `n_patients`, `n_multi_image_patients` and `max_images_per_patient`.
 `classification_auroc` keeps the pooled AUROC difference and the image-level paired
 DeLong p-value (DeLong cannot model clustering), recorded explicitly as
-`p_clustering_aware: false`; `saliency_paired` runs on one value per patient (the mean
-`b - a` over the patient's images), so its p-value is clustering-aware
-(`p_clustering_aware: true`) and its `n` counts patients. Image-unit rows have no patient
-identity and record `p_clustering_aware: null`.
+`p_clustering_aware: false`. E4-XAI is descriptive: a patient-unit `saliency_paired`
+comparison collapses to one value per patient (the mean `b - a` over the patient's
+images) and reports the patient-mean estimate with its cluster-bootstrap CI only. It
+registers no `zero_method`/`p_method` (both are rejected), carries no p-value, `reject`
+or `p_clustering_aware`, and is not part of any correction family. Image-unit rows have
+no patient identity and record `p_clustering_aware: null`.
+
+`saliency_gate` (A1/A2) is the pre-registered H4-H / H4-L gate comparison. It reuses the
+`saliency_paired` inputs (two ID-keyed per-image CSVs, `metric_column`, `threshold`), the
+same ID alignment and the same image unit, and adds `gate = {"direction":
+"superiority" | "non_inferiority", "margin": number}` with the margin already in
+positive = method-better units. `alpha` is the one-sided arm level and defaults to
+`0.025` (the expected registered value); there is no multiplicity adjustment between the
+two arms. The bootstrap (`n` defaults to 10,000, `seed` required) resamples the registered
+unit and yields
+`p_gate = (1 + #{Delta* <= margin}) / (B + 1)` and the lower bound
+`L = (K + 1)`-th smallest `Delta*`, `K = floor(alpha * (B + 1) - 1)`. The decision is
+`pass` iff `p_gate <= alpha`; at run time this is asserted to equal `L > margin`. The
+record also carries the descriptive two-sided 95% percentile CI of `Delta*`.
+Patient-unit gates are rejected: the E4 (15-patient) cohort is descriptive only.
+
+A family may set `optional_arm: true` (also readable per comparison). Its input files are
+then checked first; a comparison whose registered input file is missing is recorded with
+`status: "not_tested"` and the reason instead of raising. Every other missing input still
+raises. `requires` (only with `optional_arm`) names a JSON status file: after the inputs
+exist, each item's dotted `key` must hold one of its `pass` strings. A value in
+`not_applicable` records `status: "not_applicable"` (kept apart from "not tested", e.g.
+H4-H "uygulanamaz"); a missing file, a missing key or any other value is `not_tested`
+(fail-closed: an H CSV that exists is never enough by itself). A family of
+`saliency_gate` comparisons must be homogeneous (no other comparison kind) and is not
+corrected: `p_adjusted` stays null, `correction_applied` is "none" and `reject` repeats
+the gate `decision` at its own `alpha`, so a family-level alpha or adjusted p can never
+re-level a gate. The other families use `correction: "bh"` (unchanged) or `"holm"`
+(step-down Holm), run once over the family's registered p-bearing comparisons: a
+comparison that was not run enters with p = 1 so the family keeps its pre-registered
+size, and a CI-only comparison is not counted.
+
+A family may declare `endpoint_class: "xai_secondary"`: one pre-registered correction
+family of `saliency_paired` comparisons that may span the XAI endpoint classes
+(localization, sanity, faithfulness); it never holds a gate or a classification test.
+
+`arm` groups gates. `run_plan` writes `arms.csv`/`arms.json` (write-once) with one record
+per arm: `p_arm` is the maximum gate p-value and `decision` is `pass` iff every
+registered gate was tested and passed (intersection-union; asserted equal to
+`p_arm <= alpha`). A `not_applicable` gate makes the arm `not_applicable`, a `not_tested`
+gate makes it `not_tested`; there is no correction between arms. Kapi S is not a
+registered gate (open item A3), so every arm record carries `conditional_on_s: true`.
 
 Relative input paths are resolved against the plan file's directory, so a plan and its
 inputs travel together. `lock_plan` writes `<plan>.sha256` (and validates first);
@@ -146,6 +202,7 @@ and stamps the SHA-256 into every output row and JSON document.
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -171,15 +228,30 @@ CLASSIFICATION_ENDPOINT = "classification"
 XAI_ENDPOINT_CLASSES = ("localization", "sanity", "faithfulness")
 ENDPOINT_CLASSES = (CLASSIFICATION_ENDPOINT,) + XAI_ENDPOINT_CLASSES
 SALIENCY_KIND = "saliency_paired"
+SALIENCY_GATE_KIND = "saliency_gate"
 CLASSIFICATION_KIND = "classification_auroc"
-KINDS = (SALIENCY_KIND, CLASSIFICATION_KIND)
+KINDS = (SALIENCY_KIND, CLASSIFICATION_KIND, SALIENCY_GATE_KIND)
 ZERO_METHODS = ("wilcox", "pratt", "zsplit")
 SALIENCY_P_METHODS = ("permutation", "approx", "mcnemar_exact")
 PERMUTATION_MAX_N = 20
-CORRECTION_METHODS = ("bh",)
+CORRECTION_METHODS = ("bh", "holm")
+CORRECTION_NONE = "none"
+GATE_DIRECTIONS = ("superiority", "non_inferiority")
+GATE_ALPHA = 0.025
+GATE_DEFAULT_BOOTSTRAP = 10000
 PAIRED_DIFFERENCE = "b - a"
 UNCERTAINTY_UNITS = ("image", "patient")
 PATIENT_UNIT = "patient"
+XAI_SECONDARY_FAMILY = "xai_secondary"
+FAMILY_ENDPOINT_CLASSES = ENDPOINT_CLASSES + (XAI_SECONDARY_FAMILY,)
+STATUS_TESTED = "tested"
+STATUS_NOT_TESTED = "not_tested"
+STATUS_NOT_APPLICABLE = "not_applicable"
+RESERVED_FAMILY_NAMES = ("arms",)
+ARM_S_GATE_NOTE = (
+    "Kapi S (sanity) is not registered (open item A3); the arm decision covers the "
+    "registered gates only and is conditional on S."
+)
 CI_LEVEL = 0.95
 _AUROC_EQUAL_ATOL = 1e-12
 OUTPUT_COLUMNS = [
@@ -192,7 +264,8 @@ OUTPUT_COLUMNS = [
     "ci_high",
     "statistic",
     "p_raw",
-    "p_bh",
+    "p_adjusted",
+    "correction_applied",
     "reject",
     "plan_sha256",
     "uncertainty_unit",
@@ -201,6 +274,14 @@ OUTPUT_COLUMNS = [
     "n_multi_image_patients",
     "patient_manifest_sha256",
     "p_clustering_aware",
+    "p_gate",
+    "lower_bound",
+    "margin",
+    "direction",
+    "alpha",
+    "B",
+    "decision",
+    "status",
 ]
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -243,6 +324,12 @@ def _as_number(value: Any, where: str) -> float:
 def _as_text(value: Any, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         _fail(where, f"must be a non-empty string, got {value!r}")
+    return value
+
+
+def _as_bool(value: Any, where: str) -> bool:
+    if not isinstance(value, bool):
+        _fail(where, f"must be a boolean, got {value!r}")
     return value
 
 
@@ -308,7 +395,7 @@ def _validate_prob_columns(inputs: Dict[str, Any], where: str) -> Tuple[str, str
 def _validate_inputs(
     inputs: Any, kind: str, where: str, uncertainty_unit: str
 ) -> Dict[str, Any]:
-    saliency = kind == SALIENCY_KIND
+    saliency = kind in (SALIENCY_KIND, SALIENCY_GATE_KIND)
     allowed = ["a", "b"]
     required = ["a", "b"]
     if saliency:
@@ -397,6 +484,51 @@ def _validate_p_method(comparison: Any, where: str, zero_method: str) -> str:
     return p_method
 
 
+def _validate_requires(requires: Any, where: str) -> List[Dict[str, Any]]:
+    """Registered status-file requirements of an optional-arm comparison.
+
+    Each item names a JSON file, a dotted key into it, the values that let the
+    comparison run (`pass`) and the values that record it as `not_applicable`
+    (`not_applicable`). Anything else, a missing file or a missing key is `not_tested`.
+    """
+    if not isinstance(requires, list) or not requires:
+        _fail(where, "must be a non-empty list of {file, key, pass[, not_applicable]}")
+    normalized: List[Dict[str, Any]] = []
+    for index, item in enumerate(requires):
+        here = f"{where}[{index}]"
+        _check_keys(
+            item,
+            here,
+            allowed=("file", "key", "pass", "not_applicable"),
+            required=("file", "key", "pass"),
+        )
+        key = _as_text(item["key"], f"{here}.key")
+        if not all(key.split(".")):
+            _fail(f"{here}.key", f"{key!r} is not a dotted key path")
+        lists = {}
+        for name in ("pass", "not_applicable"):
+            values = item.get(name, [])
+            if not isinstance(values, list) or not all(
+                isinstance(value, str) and value for value in values
+            ):
+                _fail(f"{here}.{name}", "must be a list of non-empty strings")
+            lists[name] = list(values)
+        if not lists["pass"]:
+            _fail(f"{here}.pass", "must name at least one passing value")
+        overlap = sorted(set(lists["pass"]) & set(lists["not_applicable"]))
+        if overlap:
+            _fail(here, f"values {overlap} are both pass and not_applicable")
+        normalized.append(
+            {
+                "file": _as_text(item["file"], f"{here}.file"),
+                "key": key,
+                "pass": lists["pass"],
+                "not_applicable": lists["not_applicable"],
+            }
+        )
+    return normalized
+
+
 def _validate_comparison(comparison: Any, where: str) -> Dict[str, Any]:
     allowed = [
         "id",
@@ -410,6 +542,11 @@ def _validate_comparison(comparison: Any, where: str) -> Dict[str, Any]:
         "p_method",
         "uncertainty_unit",
         "bootstrap",
+        "gate",
+        "alpha",
+        "optional_arm",
+        "arm",
+        "requires",
     ]
     required = [
         "id",
@@ -444,7 +581,9 @@ def _validate_comparison(comparison: Any, where: str) -> Dict[str, Any]:
             f"{CLASSIFICATION_ENDPOINT!r}, got {endpoint_class!r}; XAI sanity is a "
             "separate endpoint",
         )
-    if kind == SALIENCY_KIND and endpoint_class == CLASSIFICATION_ENDPOINT:
+    if kind in (SALIENCY_KIND, SALIENCY_GATE_KIND) and (
+        endpoint_class == CLASSIFICATION_ENDPOINT
+    ):
         _fail(
             f"{where}.endpoint_class",
             f"saliency_paired must use one of {list(XAI_ENDPOINT_CLASSES)}, got "
@@ -473,18 +612,77 @@ def _validate_comparison(comparison: Any, where: str) -> Dict[str, Any]:
         comparison["inputs"], kind, f"{where}.inputs", uncertainty_unit
     )
 
-    if kind == SALIENCY_KIND:
-        zero_method = _validate_zero_method(comparison, where)
-        p_method = _validate_p_method(comparison, where, zero_method)
-        if p_method == "mcnemar_exact" and uncertainty_unit == PATIENT_UNIT:
+    gate: Optional[Dict[str, Any]] = None
+    gate_alpha: Optional[float] = None
+    if kind == SALIENCY_GATE_KIND:
+        if uncertainty_unit == PATIENT_UNIT:
             _fail(
-                f"{where}.p_method",
-                "mcnemar_exact needs a binary 0/1 per-image outcome; with "
-                f"uncertainty_unit {PATIENT_UNIT!r} the registered values are "
-                "patient-mean differences, so register p_method 'permutation' "
-                f"(at most {PERMUTATION_MAX_N} non-zero patient differences) or 'approx'",
+                f"{where}.uncertainty_unit",
+                "saliency_gate is registered on the image unit only; the E4 patient "
+                "cohort (about 15 patients) is descriptive (patient-mean difference + "
+                "cluster-bootstrap CI) and carries no gate, p-value or margin",
             )
+        for key in ("zero_method", "p_method"):
+            if key in comparison:
+                _fail(
+                    f"{where}.{key}",
+                    f"is not applicable to {SALIENCY_GATE_KIND} (the gate p-value is "
+                    "the bootstrap tail probability at the registered margin, not a "
+                    "signed-rank or McNemar test)",
+                )
+        gate_payload = comparison["gate"]
+        _check_keys(
+            gate_payload,
+            f"{where}.gate",
+            allowed=("direction", "margin"),
+            required=("direction", "margin"),
+        )
+        direction = gate_payload["direction"]
+        if direction not in GATE_DIRECTIONS:
+            _fail(
+                f"{where}.gate.direction",
+                f"must be one of {list(GATE_DIRECTIONS)}, got {direction!r}",
+            )
+        gate_alpha = (
+            _as_number(comparison["alpha"], f"{where}.alpha")
+            if "alpha" in comparison
+            else GATE_ALPHA
+        )
+        if not 0.0 < gate_alpha < 1.0:
+            _fail(f"{where}.alpha", f"must be in (0, 1), got {gate_alpha}")
+        gate = {
+            "direction": direction,
+            "margin": _as_number(gate_payload["margin"], f"{where}.gate.margin"),
+        }
+        zero_method = None
+        p_method = None
+    elif kind == SALIENCY_KIND:
+        if "gate" in comparison or "alpha" in comparison:
+            _fail(
+                where,
+                f"gate/alpha belong to {SALIENCY_GATE_KIND}, not {SALIENCY_KIND}",
+            )
+        if uncertainty_unit == PATIENT_UNIT:
+            # E4-XAI is descriptive: patient-mean difference + cluster-bootstrap CI,
+            # no signed-rank/permutation p-value and no reject.
+            for key in ("zero_method", "p_method"):
+                if key in comparison:
+                    _fail(
+                        f"{where}.{key}",
+                        "is not applicable to a patient-unit saliency_paired "
+                        "comparison (E4-XAI is CI-only: it carries no p-value)",
+                    )
+            zero_method = None
+            p_method = None
+        else:
+            zero_method = _validate_zero_method(comparison, where)
+            p_method = _validate_p_method(comparison, where, zero_method)
     else:
+        if "gate" in comparison or "alpha" in comparison:
+            _fail(
+                where,
+                f"gate/alpha belong to {SALIENCY_GATE_KIND}, not {kind}",
+            )
         if "zero_method" in comparison:
             _fail(
                 f"{where}.zero_method",
@@ -504,15 +702,42 @@ def _validate_comparison(comparison: Any, where: str) -> Dict[str, Any]:
         bootstrap,
         f"{where}.bootstrap",
         allowed=("n", "seed"),
-        required=("n", "seed"),
+        required=("seed",) if kind == SALIENCY_GATE_KIND else ("n", "seed"),
     )
-    n_boot = _as_int(bootstrap["n"], f"{where}.bootstrap.n")
+    if "n" in bootstrap:
+        n_boot = _as_int(bootstrap["n"], f"{where}.bootstrap.n")
+    else:
+        n_boot = GATE_DEFAULT_BOOTSTRAP
     if n_boot < 1:
         _fail(f"{where}.bootstrap.n", f"must be >= 1, got {n_boot}")
+    if kind == SALIENCY_GATE_KIND:
+        alpha_for_bound = float(gate_alpha)
+        k_minus = math.floor(alpha_for_bound * (n_boot + 1) - 1.0)
+        if k_minus < 0:
+            _fail(
+                f"{where}.bootstrap.n",
+                f"B={n_boot} is too small for alpha={alpha_for_bound}: "
+                f"floor(alpha*(B+1) - 1) = {k_minus} < 0, so the lower order "
+                "statistic does not exist; register at least "
+                f"{math.ceil(1.0 / alpha_for_bound) - 1} resamples",
+            )
     seed = _as_int(bootstrap["seed"], f"{where}.bootstrap.seed")
     if seed < 0:
         _fail(f"{where}.bootstrap.seed", f"must be >= 0, got {seed}")
 
+    arm = comparison.get("arm")
+    if arm is not None:
+        if kind != SALIENCY_GATE_KIND:
+            _fail(f"{where}.arm", f"belongs to {SALIENCY_GATE_KIND}, not {kind}")
+        arm = _as_text(arm, f"{where}.arm")
+        if not _NAME_RE.match(arm):
+            _fail(f"{where}.arm", f"{arm!r} must match {_NAME_RE.pattern}")
+    requires = None
+    if "requires" in comparison:
+        if kind == CLASSIFICATION_KIND:
+            _fail(f"{where}.requires", "is not applicable to classification_auroc")
+        requires = _validate_requires(comparison["requires"], f"{where}.requires")
+    optional_arm = _as_bool(comparison.get("optional_arm", False), f"{where}.optional_arm")
     return {
         "id": comparison_id,
         "kind": kind,
@@ -525,6 +750,11 @@ def _validate_comparison(comparison: Any, where: str) -> Dict[str, Any]:
         "p_method": p_method,
         "uncertainty_unit": uncertainty_unit,
         "bootstrap": {"n": n_boot, "seed": seed},
+        "gate": gate,
+        "alpha": gate_alpha,
+        "optional_arm": optional_arm,
+        "arm": arm,
+        "requires": requires,
     }
 
 
@@ -563,7 +793,15 @@ def validate_plan(plan: Any) -> Dict[str, Any]:
         _check_keys(
             family,
             where,
-            allowed=("name", "correction", "alpha", "endpoint_class", "description", "comparisons"),
+            allowed=(
+                "name",
+                "correction",
+                "alpha",
+                "endpoint_class",
+                "description",
+                "comparisons",
+                "optional_arm",
+            ),
             required=("name", "correction", "alpha", "comparisons"),
         )
         name = _as_text(family["name"], f"{where}.name")
@@ -571,6 +809,8 @@ def validate_plan(plan: Any) -> Dict[str, Any]:
             _fail(f"{where}.name", f"{name!r} must match {_NAME_RE.pattern}")
         if name in seen_names:
             _fail(f"{where}.name", f"duplicate family name {name!r}")
+        if name in RESERVED_FAMILY_NAMES:
+            _fail(f"{where}.name", f"{name!r} is reserved for the arm summary output")
         seen_names.add(name)
 
         correction = family["correction"]
@@ -582,12 +822,15 @@ def validate_plan(plan: Any) -> Dict[str, Any]:
         alpha = _as_number(family["alpha"], f"{where}.alpha")
         if not 0.0 < alpha < 1.0:
             _fail(f"{where}.alpha", f"must be in (0, 1), got {alpha}")
+        optional_arm = _as_bool(
+            family.get("optional_arm", False), f"{where}.optional_arm"
+        )
 
         family_class = family.get("endpoint_class")
-        if family_class is not None and family_class not in ENDPOINT_CLASSES:
+        if family_class is not None and family_class not in FAMILY_ENDPOINT_CLASSES:
             _fail(
                 f"{where}.endpoint_class",
-                f"must be one of {list(ENDPOINT_CLASSES)}, got {family_class!r}",
+                f"must be one of {list(FAMILY_ENDPOINT_CLASSES)}, got {family_class!r}",
             )
         family_description = family.get("description")
         if family_description is not None:
@@ -598,10 +841,19 @@ def validate_plan(plan: Any) -> Dict[str, Any]:
             _fail(f"{where}.comparisons", "must be a non-empty list")
         normalized_comparisons = []
         classes = set()
+        kinds = set()
         for comparison_index, comparison in enumerate(comparisons):
             normalized = _validate_comparison(
                 comparison, f"{where}.comparisons[{comparison_index}]"
             )
+            if normalized["requires"] and not (
+                optional_arm or normalized["optional_arm"]
+            ):
+                _fail(
+                    f"{where}.comparisons[{comparison_index}].requires",
+                    "needs optional_arm (family or comparison): an unmet requirement "
+                    "records not_tested/not_applicable instead of running",
+                )
             if normalized["id"] in seen_ids:
                 _fail(
                     f"{where}.comparisons[{comparison_index}].id",
@@ -609,19 +861,41 @@ def validate_plan(plan: Any) -> Dict[str, Any]:
                 )
             seen_ids.add(normalized["id"])
             classes.add(normalized["endpoint_class"])
+            kinds.add(normalized["kind"])
             normalized_comparisons.append(normalized)
-        if len(classes) != 1:
+        if family_class == XAI_SECONDARY_FAMILY:
+            # One pre-registered Holm family over the XAI secondary metrics: it may
+            # span the XAI endpoint classes, but never a gate or a classification test.
+            outside = sorted(classes - set(XAI_ENDPOINT_CLASSES))
+            if outside or kinds != {SALIENCY_KIND}:
+                _fail(
+                    where,
+                    f"{XAI_SECONDARY_FAMILY!r} holds saliency_paired comparisons of "
+                    f"{list(XAI_ENDPOINT_CLASSES)} only, got kinds {sorted(kinds)} and "
+                    f"classes {sorted(classes)}",
+                )
+            endpoint_class = XAI_SECONDARY_FAMILY
+        else:
+            if len(classes) != 1:
+                _fail(
+                    where,
+                    f"a family must not mix endpoint classes, got {sorted(classes)} "
+                    "(classification, localization, sanity and faithfulness are "
+                    "separate endpoints)",
+                )
+            endpoint_class = classes.pop()
+            if family_class is not None and family_class != endpoint_class:
+                _fail(
+                    f"{where}.endpoint_class",
+                    f"declares {family_class!r} but its comparisons are "
+                    f"{endpoint_class!r}",
+                )
+        if SALIENCY_GATE_KIND in kinds and kinds != {SALIENCY_GATE_KIND}:
             _fail(
                 where,
-                f"a family must not mix endpoint classes, got {sorted(classes)} "
-                "(classification, localization, sanity and faithfulness are separate "
-                "endpoints)",
-            )
-        endpoint_class = classes.pop()
-        if family_class is not None and family_class != endpoint_class:
-            _fail(
-                f"{where}.endpoint_class",
-                f"declares {family_class!r} but its comparisons are {endpoint_class!r}",
+                "a saliency_gate comparison must form its own family; the gate is "
+                "tested at its registered one-sided arm level and is never pooled "
+                "with another comparison kind",
             )
 
         normalized_families.append(
@@ -632,8 +906,24 @@ def validate_plan(plan: Any) -> Dict[str, Any]:
                 "endpoint_class": endpoint_class,
                 "description": family_description,
                 "comparisons": normalized_comparisons,
+                "optional_arm": optional_arm,
             }
         )
+
+    arm_alphas: Dict[str, set] = {}
+    for normalized_family in normalized_families:
+        for normalized_comparison in normalized_family["comparisons"]:
+            if normalized_comparison["arm"] is not None:
+                arm_alphas.setdefault(normalized_comparison["arm"], set()).add(
+                    float(normalized_comparison["alpha"])
+                )
+    for arm_label, levels in sorted(arm_alphas.items()):
+        if len(levels) != 1:
+            _fail(
+                f"plan.arm[{arm_label}]",
+                f"the gates of one arm must register one alpha (the arm level), got "
+                f"{sorted(levels)}",
+            )
 
     return {
         "plan_version": PLAN_VERSION,
@@ -913,6 +1203,101 @@ def bootstrap_mean_median_ci(
     }
 
 
+def bootstrap_mean_draws(
+    differences: np.ndarray, n_boot: int, seed: int
+) -> np.ndarray:
+    """Bootstrap means of the registered unit values, in draw order.
+
+    The resampling scheme is the one `bootstrap_mean_median_ci` uses: each draw takes
+    `n` values with replacement from the registered unit values (image differences, or
+    patient-mean differences if a gate were ever registered on patients), so resampling
+    these values resamples the unit. Returned array length is `n_boot`.
+    """
+    diff = np.asarray(differences, dtype=float)
+    if diff.size == 0:
+        raise ValueError("bootstrap needs at least one paired difference")
+    if n_boot < 1:
+        raise ValueError(f"n_boot must be >= 1, got {n_boot}")
+    rng = np.random.default_rng(seed)
+    n = diff.size
+    draws = np.empty(n_boot, dtype=float)
+    for index in range(n_boot):
+        draws[index] = diff[rng.integers(0, n, size=n)].mean()
+    return draws
+
+
+def gate_decision(
+    draws: np.ndarray, margin: float, alpha: float, direction: str
+) -> Dict[str, Any]:
+    """One-sided bootstrap gate at a fixed margin (A1/A2).
+
+    `draws` holds the bootstrap replicates of Delta = paired mean difference (method
+    minus comparator, positive = method better). Then
+    `p_gate = (1 + #{Delta* <= margin}) / (B + 1)` and the lower confidence bound is
+    the `(K + 1)`-th smallest replicate with `K = floor(alpha * (B + 1) - 1)`. The
+    decision is `pass` iff `p_gate <= alpha`; that is asserted at run time to be the
+    same event as `L > margin`. `K < 0` (B too small for alpha) raises. The reported
+    two-sided 95% CI is descriptive and uses order statistics: its lower end is `L` and
+    its upper end is the symmetric `(B - K)`-th smallest replicate.
+    """
+    values = np.asarray(draws, dtype=float)
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError("gate needs a one-dimensional bootstrap sample")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("gate bootstrap replicates must be finite")
+    if not 0.0 < float(alpha) < 1.0:
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    if direction not in GATE_DIRECTIONS:
+        raise ValueError(f"direction must be one of {list(GATE_DIRECTIONS)}, got {direction!r}")
+    margin_value = float(margin)
+    if not np.isfinite(margin_value):
+        raise ValueError(f"margin must be finite, got {margin!r}")
+
+    b = int(values.size)
+    k_minus = math.floor(float(alpha) * (b + 1) - 1.0)
+    if k_minus < 0:
+        raise ValueError(
+            f"B={b} is too small for alpha={alpha}: "
+            f"floor(alpha*(B+1) - 1) = {k_minus} < 0, so the lower order statistic "
+            f"does not exist; register at least {math.ceil(1.0 / float(alpha)) - 1} "
+            "resamples"
+        )
+    ordered = np.sort(values)
+    lower_index = k_minus + 1
+    if lower_index > b:
+        raise ValueError(
+            f"lower bound index {lower_index} exceeds B={b} for alpha={alpha}"
+        )
+    lower_bound = float(ordered[lower_index - 1])
+    upper_index = b - k_minus
+    if upper_index < lower_index:
+        raise ValueError(
+            f"alpha={alpha} leaves no two-sided interval for B={b}: lower index "
+            f"{lower_index} exceeds upper index {upper_index}"
+        )
+    ci_low = lower_bound
+    ci_high = float(ordered[upper_index - 1])
+    p_gate = (1.0 + float(np.count_nonzero(values <= margin_value))) / float(b + 1)
+    passed = bool(p_gate <= float(alpha))
+    if passed != bool(lower_bound > margin_value):
+        raise RuntimeError(
+            "gate consistency check failed: p_gate <= alpha must equal L > margin; "
+            f"got p_gate={p_gate}, alpha={alpha}, L={lower_bound}, margin={margin_value}, "
+            f"B={b}"
+        )
+    return {
+        "p_gate": p_gate,
+        "lower_bound": lower_bound,
+        "margin": margin_value,
+        "direction": direction,
+        "alpha": float(alpha),
+        "B": b,
+        "decision": "pass" if passed else "fail",
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+    }
+
+
 def patient_mean_differences(
     differences: np.ndarray, patient_ids: np.ndarray
 ) -> np.ndarray:
@@ -1088,7 +1473,7 @@ def delong_paired(
 def benjamini_hochberg(
     p_values: Sequence[float], alpha: float
 ) -> Tuple[List[bool], List[float]]:
-    """Benjamini-Hochberg FDR over exactly the supplied family; returns (reject, p_bh)."""
+    """Benjamini-Hochberg FDR over exactly the supplied family; returns (reject, adjusted)."""
     values = np.asarray(p_values, dtype=float)
     if values.size == 0:
         raise ValueError("Benjamini-Hochberg needs at least one p-value")
@@ -1099,6 +1484,25 @@ def benjamini_hochberg(
     if not 0.0 < float(alpha) < 1.0:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
     reject, adjusted, _, _ = multipletests(values, alpha=float(alpha), method="fdr_bh")
+    return [bool(item) for item in reject], [float(item) for item in adjusted]
+
+
+def holm(p_values: Sequence[float], alpha: float) -> Tuple[List[bool], List[float]]:
+    """Step-down Holm family-wise correction; returns (reject, p_holm).
+
+    Same input contract as `benjamini_hochberg`; the p-values are ordered, multiplied by
+    the remaining hypothesis count, made monotone and capped at 1.
+    """
+    values = np.asarray(p_values, dtype=float)
+    if values.size == 0:
+        raise ValueError("Holm needs at least one p-value")
+    if not np.all(np.isfinite(values)):
+        raise ValueError(f"p-values must be finite, got {values.tolist()}")
+    if np.any((values < 0.0) | (values > 1.0)):
+        raise ValueError(f"p-values must lie in [0, 1], got {values.tolist()}")
+    if not 0.0 < float(alpha) < 1.0:
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    reject, adjusted, _, _ = multipletests(values, alpha=float(alpha), method="holm")
     return [bool(item) for item in reject], [float(item) for item in adjusted]
 
 
@@ -1335,7 +1739,7 @@ def _p_clustering_aware(kind: str, uncertainty_unit: str) -> Optional[bool]:
     """
     if uncertainty_unit != PATIENT_UNIT:
         return None
-    return kind == SALIENCY_KIND
+    return False if kind == CLASSIFICATION_KIND else None
 
 
 # --------------------------------------------------------------------------- comparisons
@@ -1405,7 +1809,7 @@ def saliency_paired_comparison(
             differences, patient_context["patient_ids"]
         )
         tie_quantity = "patient-mean |b - a| (non-zero)"
-        statistic, p_value = _signed_rank_test(comparison, unit_differences)
+        statistic, p_value = None, None  # E4-XAI is CI-only: no test, no p-value
 
     n = int(unit_differences.size)
     n_zero, n_ties = _zero_and_tie_counts(unit_differences)
@@ -1457,6 +1861,101 @@ def saliency_paired_comparison(
         "ci_median_high": bootstrap["ci_median_high"],
         "degenerate": degenerate,
         **_patient_fields(patient_context, n_images),
+    }
+
+
+def saliency_gate_comparison(
+    comparison: Dict[str, Any], plan_dir: Path
+) -> Dict[str, Any]:
+    """One-sided bootstrap gate on the paired `b - a` at the fixed arm level (A1/A2).
+
+    The inputs, cohort filter, threshold, ID alignment and registered unit are exactly
+    those of `saliency_paired`; only the inference changes. `gate.margin` is already in
+    positive = method-better units (ROAD-MoRF and deletion are sign-flipped upstream).
+    The bootstrap resamples the image differences with the registered `n`/`seed`; the
+    record carries `p_gate`, `lower_bound`, `margin`, `direction`, `alpha`, `B`,
+    `decision` and the descriptive two-sided 95% percentile CI. The one-sided gate never
+    enters a secondary correction family: `compute_family` records `p_adjusted = null`,
+    `correction_applied = "none"` and repeats `decision` in `reject`.
+    """
+    if comparison["kind"] != SALIENCY_GATE_KIND:
+        raise ValueError(f"not a {SALIENCY_GATE_KIND} comparison: {comparison['id']!r}")
+    if comparison["uncertainty_unit"] != "image":
+        raise ValueError(
+            f"comparison {comparison['id']!r}: a saliency_gate is registered on the "
+            "image unit only; the E4 patient cohort is descriptive (no gate, p or "
+            "margin)"
+        )
+    cid = comparison["id"]
+    inputs = comparison["inputs"]
+    frame_a = _prepare_saliency_side(comparison, "a", plan_dir)
+    frame_b = _prepare_saliency_side(comparison, "b", plan_dir)
+    aligned_a, aligned_b = align_by_id(frame_a, frame_b, key="image_id")
+    values_a = _numeric_column(aligned_a, inputs["metric_column"], cid, "a")
+    values_b = _numeric_column(aligned_b, inputs["metric_column"], cid, "b")
+    differences = values_b - values_a
+    n_images = int(differences.size)
+    if n_images < 1:
+        raise RuntimeError(f"comparison {cid!r}: no aligned rows to test")
+
+    draws = bootstrap_mean_draws(
+        differences,
+        comparison["bootstrap"]["n"],
+        comparison["bootstrap"]["seed"],
+    )
+    gate = gate_decision(
+        draws,
+        comparison["gate"]["margin"],
+        comparison["alpha"],
+        comparison["gate"]["direction"],
+    )
+    n_zero, n_ties = _zero_and_tie_counts(differences)
+    return {
+        "comparison_id": cid,
+        "kind": SALIENCY_GATE_KIND,
+        "endpoint_class": comparison["endpoint_class"],
+        "description": comparison["description"],
+        "inputs": {
+            "a": str(_resolve_input(inputs["a"], plan_dir)),
+            "b": str(_resolve_input(inputs["b"], plan_dir)),
+            "metric_column": inputs["metric_column"],
+            "threshold": inputs["threshold"],
+            "patient_manifest": None,
+        },
+        "cohort": comparison["cohort"],
+        "paired_difference": comparison["paired_difference"],
+        "p_method": None,
+        "uncertainty_unit": comparison["uncertainty_unit"],
+        "p_clustering_aware": _p_clustering_aware(
+            SALIENCY_GATE_KIND, comparison["uncertainty_unit"]
+        ),
+        "bootstrap": {
+            "n": comparison["bootstrap"]["n"],
+            "seed": comparison["bootstrap"]["seed"],
+            "n_used": comparison["bootstrap"]["n"],
+        },
+        "gate": {
+            "direction": comparison["gate"]["direction"],
+            "margin": comparison["gate"]["margin"],
+        },
+        "alpha": comparison["alpha"],
+        "n": n_images,
+        "estimate": float(differences.mean()),
+        "ci_low": gate["ci_low"],
+        "ci_high": gate["ci_high"],
+        "statistic": None,
+        "p_raw": gate["p_gate"],
+        "p_gate": gate["p_gate"],
+        "lower_bound": gate["lower_bound"],
+        "margin": gate["margin"],
+        "direction": gate["direction"],
+        "B": gate["B"],
+        "decision": gate["decision"],
+        "n_zero_diffs": n_zero,
+        "n_ties": n_ties,
+        "tie_quantity": "|b - a| (non-zero)",
+        "status": "tested",
+        **_patient_fields(None, n_images),
     }
 
 
@@ -1587,6 +2086,7 @@ def classification_auroc_comparison(
 
 _COMPARATORS = {
     SALIENCY_KIND: saliency_paired_comparison,
+    SALIENCY_GATE_KIND: saliency_gate_comparison,
     CLASSIFICATION_KIND: classification_auroc_comparison,
 }
 
@@ -1605,16 +2105,273 @@ def compute_comparison(
 # --------------------------------------------------------------------------- family / run
 
 
-def compute_family(family: Dict[str, Any], plan_dir: Path) -> List[Dict[str, Any]]:
-    """Compute every registered comparison, then BH once over exactly this family."""
-    records = [compute_comparison(comparison, plan_dir) for comparison in family["comparisons"]]
-    reject, adjusted = benjamini_hochberg(
-        [record["p_raw"] for record in records], family["alpha"]
+def _missing_input_reason(
+    comparison: Dict[str, Any], plan_dir: Path
+) -> Optional[str]:
+    """Reason string if a registered input file is missing, else None.
+
+    Only file existence is checked: an optional arm turns a missing input file into a
+    `not_tested` record. Every other failure (unreadable/empty file, hash mismatch) still
+    raises inside the comparison.
+    """
+    inputs = comparison["inputs"]
+    candidates = [("a", inputs["a"]), ("b", inputs["b"])]
+    if inputs.get("patient_manifest"):
+        candidates.append(("patient_manifest", inputs["patient_manifest"]))
+    for side, text in candidates:
+        path = _resolve_input(text, plan_dir)
+        if not path.is_file():
+            return f"input {side} not found: {path}"
+    return None
+
+
+def _requirement_outcome(
+    comparison: Dict[str, Any], plan_dir: Path
+) -> Optional[Tuple[str, str]]:
+    """(status, reason) when a registered status requirement is not met, else None.
+
+    Fail-closed: a missing/unreadable file, a missing key or any value outside `pass`
+    and `not_applicable` is `not_tested`; only the registered `not_applicable` values
+    record `not_applicable` (kept apart from "not tested", protokol §9.5).
+    """
+    for requirement in comparison.get("requires") or []:
+        path = _resolve_input(requirement["file"], plan_dir)
+        if not path.is_file():
+            return STATUS_NOT_TESTED, f"requirement file not found: {path}"
+        try:
+            value: Any = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            return STATUS_NOT_TESTED, f"requirement file unreadable: {path}: {error}"
+        for part in requirement["key"].split("."):
+            if not isinstance(value, dict) or part not in value:
+                return (
+                    STATUS_NOT_TESTED,
+                    f"requirement key {requirement['key']!r} missing in {path}",
+                )
+            value = value[part]
+        if isinstance(value, str) and value in requirement["pass"]:
+            continue
+        if isinstance(value, str) and value in requirement["not_applicable"]:
+            return (
+                STATUS_NOT_APPLICABLE,
+                f"{requirement['key']} = {value!r} in {path}",
+            )
+        return (
+            STATUS_NOT_TESTED,
+            f"{requirement['key']} = {value!r} in {path} is not one of "
+            f"{requirement['pass']}",
+        )
+    return None
+
+
+def _not_tested_record(
+    comparison: Dict[str, Any],
+    plan_dir: Path,
+    reason: str,
+    status: str = STATUS_NOT_TESTED,
+) -> Dict[str, Any]:
+    """Record for an optional-arm comparison whose input file is missing."""
+    inputs = comparison["inputs"]
+    manifest = inputs.get("patient_manifest")
+    return {
+        "comparison_id": comparison["id"],
+        "kind": comparison["kind"],
+        "endpoint_class": comparison["endpoint_class"],
+        "description": comparison["description"],
+        "inputs": {
+            "a": str(_resolve_input(inputs["a"], plan_dir)),
+            "b": str(_resolve_input(inputs["b"], plan_dir)),
+            "patient_manifest": (
+                str(_resolve_input(manifest, plan_dir)) if manifest else None
+            ),
+        },
+        "cohort": comparison["cohort"],
+        "paired_difference": comparison["paired_difference"],
+        "p_method": comparison.get("p_method"),
+        "uncertainty_unit": comparison["uncertainty_unit"],
+        "p_clustering_aware": _p_clustering_aware(
+            comparison["kind"], comparison["uncertainty_unit"]
+        ),
+        "bootstrap": dict(comparison["bootstrap"]),
+        "gate": comparison.get("gate"),
+        "alpha": comparison.get("alpha"),
+        "n": None,
+        "estimate": None,
+        "ci_low": None,
+        "ci_high": None,
+        "statistic": None,
+        "p_raw": None,
+        "p_adjusted": None,
+        "correction_applied": None,
+        "reject": None,
+        "n_images": None,
+        "n_patients": None,
+        "n_multi_image_patients": None,
+        "max_images_per_patient": None,
+        "patient_manifest": None,
+        "patient_manifest_sha256": None,
+        "status": status,
+        "reason": reason,
+    }
+
+
+def _is_p_bearing(comparison: Dict[str, Any]) -> bool:
+    """Does this registered comparison produce a p-value (E4-XAI saliency does not)?"""
+    return not (
+        comparison["kind"] == SALIENCY_KIND
+        and comparison["uncertainty_unit"] == PATIENT_UNIT
     )
-    for record, p_bh, rejected in zip(records, adjusted, reject):
-        record["p_bh"] = p_bh
-        record["reject"] = rejected
+
+
+def compute_family(family: Dict[str, Any], plan_dir: Path) -> List[Dict[str, Any]]:
+    """Compute every registered comparison, then correct once over exactly this family.
+
+    A family (or comparison) marked `optional_arm` records a comparison whose input
+    file is missing as `not_tested`, and one whose registered `requires` status is not
+    met as `not_tested` or `not_applicable`; every other missing input raises as
+    before. For a secondary family the declared `bh`/`holm` correction runs once over
+    the registered p-bearing comparisons: a comparison that was not run enters with
+    p = 1 so the family size stays the pre-registered one, and a CI-only comparison
+    (no p-value) is not part of it. Every record says which correction produced its
+    `p_adjusted` through `correction_applied` ("bh", "holm" or "none"). A gate family
+    applies no correction: `p_adjusted` stays null, `correction_applied` is "none" and
+    `reject` repeats the record's own gate `decision` at its registered alpha, so a
+    family-level alpha or adjusted p can never re-level a gate.
+    """
+    records = []
+    for comparison in family["comparisons"]:
+        optional = bool(family.get("optional_arm") or comparison.get("optional_arm"))
+        if optional:
+            reason = _missing_input_reason(comparison, plan_dir)
+            if reason is not None:
+                records.append(_not_tested_record(comparison, plan_dir, reason))
+                continue
+            unmet = _requirement_outcome(comparison, plan_dir)
+            if unmet is not None:
+                status, reason = unmet
+                records.append(
+                    _not_tested_record(comparison, plan_dir, reason, status=status)
+                )
+                continue
+        record = compute_comparison(comparison, plan_dir)
+        record.setdefault("status", STATUS_TESTED)
+        records.append(record)
+
+    gate_family = any(
+        record["kind"] == SALIENCY_GATE_KIND for record in records
+    )
+    if gate_family:
+        for record in records:
+            record["p_adjusted"] = None
+            record["correction_applied"] = CORRECTION_NONE
+            record["reject"] = (
+                record["decision"] == "pass"
+                if record["status"] == STATUS_TESTED
+                else None
+            )
+        return records
+
+    for record in records:
+        record["p_adjusted"] = None
+        record["correction_applied"] = CORRECTION_NONE
+        record["reject"] = None
+    members = []
+    for comparison, record in zip(family["comparisons"], records):
+        if not _is_p_bearing(comparison):
+            continue
+        # The family correction is what produced (or would have produced) this
+        # comparison's adjusted p-value; a not-run member still enters the correction
+        # with p = 1, so it is labelled even though its own `p_adjusted` stays null.
+        record["correction_applied"] = family["correction"]
+        if record["status"] == STATUS_TESTED:
+            members.append((record, record["p_raw"]))
+        else:
+            members.append((None, 1.0))
+    correct = benjamini_hochberg if family["correction"] == "bh" else holm
+    if any(record is not None for record, _ in members):
+        reject, adjusted = correct(
+            [p_value for _, p_value in members], family["alpha"]
+        )
+        for (record, _), p_value, rejected in zip(members, adjusted, reject):
+            if record is not None:
+                record["p_adjusted"] = p_value
+                record["reject"] = rejected
     return records
+
+
+def compute_arms(
+    computed: Sequence[Tuple[Dict[str, Any], List[Dict[str, Any]]]]
+) -> List[Dict[str, Any]]:
+    """Intersection-union result of every registered arm (A1/A2, protokol §9.7).
+
+    The arm's gates are the `saliency_gate` comparisons carrying that `arm` label. The
+    arm p-value is the maximum gate p-value and the arm passes iff every registered
+    gate was tested and passed, which is the same event as `p_arm <= alpha_arm`
+    (asserted). A gate that is `not_applicable` makes the arm `not_applicable`, and a
+    gate that is `not_tested` makes it `not_tested`; neither is ever read as a pass or a
+    fail. No correction is applied between arms. Kapi S is not registered (open item
+    A3), so every arm record is flagged `conditional_on_s`.
+    """
+    grouped: Dict[str, List[Tuple[str, Dict[str, Any], Dict[str, Any]]]] = {}
+    for family, records in computed:
+        for comparison, record in zip(family["comparisons"], records):
+            if comparison.get("arm") is not None:
+                grouped.setdefault(comparison["arm"], []).append(
+                    (family["name"], comparison, record)
+                )
+    arms = []
+    for arm in sorted(grouped):
+        items = grouped[arm]
+        alphas = {float(comparison["alpha"]) for _, comparison, _ in items}
+        if len(alphas) != 1:
+            raise ValueError(
+                f"arm {arm!r}: its gates register different alphas {sorted(alphas)}"
+            )
+        alpha = alphas.pop()
+        statuses = [record["status"] for _, _, record in items]
+        gates = [
+            {
+                "family": name,
+                "comparison_id": record["comparison_id"],
+                "status": record["status"],
+                "p_gate": record.get("p_gate"),
+                "decision": record.get("decision"),
+                "margin": comparison["gate"]["margin"],
+                "direction": comparison["gate"]["direction"],
+                "reason": record.get("reason"),
+            }
+            for name, comparison, record in items
+        ]
+        p_arm = None
+        decision = None
+        if STATUS_NOT_APPLICABLE in statuses:
+            status = STATUS_NOT_APPLICABLE
+        elif STATUS_NOT_TESTED in statuses:
+            status = STATUS_NOT_TESTED
+        else:
+            status = STATUS_TESTED
+            p_arm = max(float(record["p_gate"]) for _, _, record in items)
+            passed = all(record["decision"] == "pass" for _, _, record in items)
+            if passed != bool(p_arm <= alpha):
+                raise RuntimeError(
+                    f"arm {arm!r}: max p_gate {p_arm} and the gate decisions disagree"
+                )
+            decision = "pass" if passed else "fail"
+        arms.append(
+            {
+                "arm": arm,
+                "status": status,
+                "n_gates": len(items),
+                "n_tested": statuses.count(STATUS_TESTED),
+                "alpha": alpha,
+                "p_arm": p_arm,
+                "decision": decision,
+                "conditional_on_s": True,
+                "s_gate": {"registered": False, "note": ARM_S_GATE_NOTE},
+                "gates": gates,
+            }
+        )
+    return arms
 
 
 def _json_safe(value: Any) -> Any:
@@ -1664,9 +2421,16 @@ def run_plan(path: Path, out_dir: Path) -> Dict[str, Any]:
 
     output_path = Path(out_dir)
     planned_targets = []
+    arm_targets = [output_path / "arms.csv", output_path / "arms.json"]
     for family in plan["families"]:
         planned_targets.append(output_path / f"{family['name']}.csv")
         planned_targets.append(output_path / f"{family['name']}.json")
+    if any(
+        comparison["arm"] is not None
+        for family in plan["families"]
+        for comparison in family["comparisons"]
+    ):
+        planned_targets.extend(arm_targets)
     existing = [str(target) for target in planned_targets if target.exists()]
     if existing:
         raise RuntimeError(
@@ -1677,6 +2441,9 @@ def run_plan(path: Path, out_dir: Path) -> Dict[str, Any]:
     computed = [
         (family, compute_family(family, plan_dir)) for family in plan["families"]
     ]
+    # The arm results are computed before any output exists, so a failure here can
+    # never leave a partial write-once output behind.
+    arms = compute_arms(computed)
 
     output_path.mkdir(parents=True, exist_ok=True)
     generated = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1695,7 +2462,8 @@ def run_plan(path: Path, out_dir: Path) -> Dict[str, Any]:
                 "ci_high": record["ci_high"],
                 "statistic": record["statistic"],
                 "p_raw": record["p_raw"],
-                "p_bh": record["p_bh"],
+                "p_adjusted": record["p_adjusted"],
+                "correction_applied": record["correction_applied"],
                 "reject": record["reject"],
                 "plan_sha256": digest,
                 "uncertainty_unit": record["uncertainty_unit"],
@@ -1704,6 +2472,14 @@ def run_plan(path: Path, out_dir: Path) -> Dict[str, Any]:
                 "n_multi_image_patients": record["n_multi_image_patients"],
                 "patient_manifest_sha256": record["patient_manifest_sha256"],
                 "p_clustering_aware": record["p_clustering_aware"],
+                "p_gate": record.get("p_gate"),
+                "lower_bound": record.get("lower_bound"),
+                "margin": record.get("margin"),
+                "direction": record.get("direction"),
+                "alpha": record.get("alpha"),
+                "B": record.get("B"),
+                "decision": record.get("decision"),
+                "status": record["status"],
             }
             for record in records
         ]
@@ -1726,10 +2502,39 @@ def run_plan(path: Path, out_dir: Path) -> Dict[str, Any]:
             json.dump(_json_safe(payload), handle, indent=2)
         outputs[family["name"]] = {"csv": str(csv_path), "json": str(json_path)}
 
+    arm_outputs: Dict[str, str] = {}
+    if arms:
+        arm_rows = [
+            {
+                "arm": item["arm"],
+                "status": item["status"],
+                "n_gates": item["n_gates"],
+                "n_tested": item["n_tested"],
+                "alpha": item["alpha"],
+                "p_arm": item["p_arm"],
+                "decision": item["decision"],
+                "conditional_on_s": item["conditional_on_s"],
+                "plan_sha256": digest,
+            }
+            for item in arms
+        ]
+        pd.DataFrame(arm_rows).to_csv(arm_targets[0], index=False)
+        arm_payload = {
+            "arms": arms,
+            "correction_between_arms": "none",
+            "plan_path": str(plan_path.resolve()),
+            "plan_sha256": digest,
+            "generated_utc": generated,
+        }
+        with open(arm_targets[1], "w", encoding="utf-8") as handle:
+            json.dump(_json_safe(arm_payload), handle, indent=2)
+        arm_outputs = {"csv": str(arm_targets[0]), "json": str(arm_targets[1])}
+
     return {
         "plan": str(plan_path.resolve()),
         "plan_sha256": digest,
         "outputs": outputs,
+        "arms": arm_outputs,
     }
 
 
