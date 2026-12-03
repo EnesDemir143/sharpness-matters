@@ -23,6 +23,7 @@ import matplotlib.pyplot as plt
 
 from sharpness_matters.config.load_config import cfg
 from sharpness_matters.ptx.corrected.preprocess import minmax_per_image
+from sharpness_matters.ptx.utils.classification_eval import clopper_pearson_interval
 
 HOME = Path(__file__).resolve().parent.parent
 
@@ -867,6 +868,7 @@ def compute_scores_chunked(
     rows: Dict[str, List[Dict[str, Any]]] = {RULE_MAIN: [], RULE_LEGACY: []}
     negative_rows: Dict[str, List[Dict[str, Any]]] = {RULE_MAIN: [], RULE_LEGACY: []}
     positive_ids: List[str] = []
+    positive_probs: List[float] = []
     negative_ids: List[str] = []
     unscorable: List[str] = []
     num_chunks = int(math.ceil(n_images / chunk_size))
@@ -917,6 +919,7 @@ def compute_scores_chunked(
             scored = score_fold_saliency(fold_maps, ground_truth, thresholds)
             if label == 1:
                 positive_ids.append(image_id)
+                positive_probs.append(prob)
                 for rule in (RULE_MAIN, RULE_LEGACY):
                     for threshold in thresholds:
                         metric = scored["scores"][rule][float(threshold)]
@@ -973,6 +976,21 @@ def compute_scores_chunked(
         for row in rows[RULE_MAIN]
         if row["threshold"] == thresholds[0] and row["decision"] == 1
     )
+    # P §11.1: E3 has only positives, so the baseline-CV total sensitivity at tau is
+    # reported with TP, FN and the exact two-sided Clopper-Pearson interval; a second,
+    # fixed 0.5 operating point is carried next to it (independent of `tau`).
+    sensitivity_ci = (
+        list(clopper_pearson_interval(n_tp, n_positive)) if n_positive else None
+    )
+    tp_0_5 = sum(1 for prob in positive_probs if prob >= 0.5)
+    threshold_0_5 = {
+        "tp": tp_0_5,
+        "fn": n_positive - tp_0_5,
+        "sensitivity": (float(tp_0_5) / n_positive) if n_positive else None,
+        "sensitivity_ci": (
+            list(clopper_pearson_interval(tp_0_5, n_positive)) if n_positive else None
+        ),
+    }
     results: Dict[str, Dict[str, Any]] = {}
     for rule in (RULE_MAIN, RULE_LEGACY):
         results[rule] = {
@@ -989,7 +1007,11 @@ def compute_scores_chunked(
             "n_positive": n_positive,
             "n_negative": len(negative_ids),
             "n_tp": n_tp,
+            "tp": n_tp,
+            "fn": n_positive - n_tp,
             "sensitivity": (float(n_tp) / n_positive) if n_positive else float("nan"),
+            "sensitivity_ci": sensitivity_ci,
+            "threshold_0_5": dict(threshold_0_5),
             "positive_ids": positive_ids,
             "rows": rows[rule],
             "negative_rows": negative_rows[rule],

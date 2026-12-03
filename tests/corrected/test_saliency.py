@@ -729,3 +729,114 @@ def test_hit_and_pixel_auprc_denominators(tmp_path):
     assert (
         legacy_summary["summaries"]["0.5"]["all_positive"]["pixel_auprc_mean"] is None
     )
+
+
+def _clopper_pearson(k: int, n: int, alpha: float = 0.05):
+    """Independent closed-form Clopper-Pearson bounds (test-side expectation)."""
+    from scipy.stats import beta
+
+    lower = 0.0 if k == 0 else float(beta.ppf(alpha / 2.0, k, n - k + 1))
+    upper = 1.0 if k == n else float(beta.ppf(1.0 - alpha / 2.0, k + 1, n - k))
+    return lower, upper
+
+
+def test_baseline_sensitivity_block_with_every_positive_predicted(tmp_path):
+    """P §11.1: tp = n -> sensitivity 1.0, CI lower from Clopper-Pearson, upper 1.0."""
+    cache_dir, dataset, record = _two_image_run(tmp_path)
+
+    main = _scores(cache_dir, dataset, record)[RULE_MAIN]
+
+    lower, upper = _clopper_pearson(2, 2)
+    assert main["n_positive"] == 2
+    assert main["n_tp"] == 2
+    assert main["tp"] == 2
+    assert main["fn"] == 0
+    assert main["sensitivity"] == pytest.approx(1.0)
+    assert main["sensitivity_ci"] == pytest.approx([lower, upper])
+
+    block = main["threshold_0_5"]
+    assert set(block) == {"tp", "fn", "sensitivity", "sensitivity_ci"}
+    assert block["tp"] == 2
+    assert block["fn"] == 0
+    assert block["sensitivity"] == pytest.approx(1.0)
+    assert block["sensitivity_ci"] == pytest.approx([lower, upper])
+
+
+def test_baseline_sensitivity_block_with_zero_and_non_half_tau(tmp_path):
+    """tp = 0 -> lower bound 0.0; the 0.5 block never follows `tau`."""
+    gt_pos = np.zeros((32, 32), dtype=np.uint8)
+    gt_pos[8:16, 8:16] = 1
+    items = [_item("p1", 1, gt_pos), _item("p2", 1, gt_pos)]
+    cams = {
+        image_id: [_hot_cam(16, 4 + fold, 4 + fold) for fold in range(K_FOLDS)]
+        for image_id in ("p1", "p2")
+    }
+    # tau = 0.3 -> one of the two positives is predicted positive, 0.5 -> neither is.
+    record = _record(tau=0.3)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _write_run(cache_dir, items, {"p1": 0.4, "p2": 0.2}, cams, record)
+
+    main = _scores(cache_dir, _MaskedDataset(items), record)[RULE_MAIN]
+
+    assert main["tau"] == pytest.approx(0.3)
+    assert main["tp"] == 1
+    assert main["fn"] == 1
+    assert main["sensitivity"] == pytest.approx(0.5)
+    assert main["sensitivity_ci"] == pytest.approx(_clopper_pearson(1, 2))
+    block = main["threshold_0_5"]
+    assert block["tp"] == 0
+    assert block["fn"] == 2
+    assert block["sensitivity"] == pytest.approx(0.0)
+    assert block["sensitivity_ci"] == pytest.approx(_clopper_pearson(0, 2))
+    assert block["sensitivity_ci"][0] == pytest.approx(0.0)
+
+    # All positives below tau as well: tp = 0 at both operating points.
+    zero_record = _record(tau=0.5)
+    zero_cache = tmp_path / "cache_zero"
+    zero_cache.mkdir()
+    _write_run(zero_cache, items, {"p1": 0.4, "p2": 0.2}, cams, zero_record)
+
+    zero_main = _scores(zero_cache, _MaskedDataset(items), zero_record)[RULE_MAIN]
+
+    assert zero_main["tp"] == 0
+    assert zero_main["fn"] == 2
+    assert zero_main["sensitivity_ci"] == pytest.approx(_clopper_pearson(0, 2))
+    assert zero_main["threshold_0_5"]["sensitivity"] == pytest.approx(0.0)
+
+
+def test_baseline_sensitivity_keys_are_written_and_existing_keys_kept(tmp_path):
+    """The new keys enter the per-rule JSON; every previously written key stays."""
+    cache_dir, dataset, record = _two_image_run(tmp_path)
+    results = _scores(cache_dir, dataset, record)
+
+    written = write_saliency_outputs(results, tmp_path / "out", "synthetic", "resnet", 64)
+
+    for rule in (RULE_MAIN, RULE_LEGACY):
+        summary = json.loads(Path(written[rule]["summary"]).read_text())
+        for key in (
+            "rule",
+            "sensitivity_analysis",
+            "tau",
+            "thresholds",
+            "n_images",
+            "n_positive",
+            "n_negative",
+            "n_tp",
+            "sensitivity",
+            "summaries",
+            "tp",
+            "fn",
+            "sensitivity_ci",
+            "threshold_0_5",
+        ):
+            assert key in summary
+        assert summary["n_tp"] == summary["tp"] == 2
+        assert summary["fn"] == 0
+        assert set(summary["threshold_0_5"]) == {
+            "tp",
+            "fn",
+            "sensitivity",
+            "sensitivity_ci",
+        }
+        assert summary["threshold_0_5"]["sensitivity_ci"] is not None

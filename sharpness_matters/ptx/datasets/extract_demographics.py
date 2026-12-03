@@ -29,11 +29,17 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import json
 import argparse
-from typing import Dict, Tuple, Any
+import numpy as np
+from typing import Dict, Tuple, Any, Optional
+from sklearn.metrics import roc_auc_score
 
 
 from sharpness_matters.ptx.datasets.vin_dataset import VinDataset
 from sharpness_matters.ptx.datasets.siim_acr_dataset import ChestXrayDataset
+from sharpness_matters.ptx.utils.classification_eval import (
+    clopper_pearson_interval,
+    threshold_metrics,
+)
 from sharpness_matters.ptx.utils.logging_utils import initialize_logger
 from sharpness_matters.config.load_config import cfg
 
@@ -61,6 +67,205 @@ def dedupe_demographics_by_image_id(
     before = len(df)
     deduped = df.drop_duplicates(subset="image_id", keep="first").reset_index(drop=True)
     return deduped, before - len(deduped)
+
+
+UNKNOWN_GROUP = "unknown"
+
+
+def _auroc_with_bootstrap_ci(
+    labels: np.ndarray,
+    probs: np.ndarray,
+    alpha: float = 0.05,
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """AUROC plus a seeded percentile bootstrap interval.
+
+    A group with a single class, or an interval whose resamples never retain both
+    classes, returns `None` instead of a fabricated value. The RNG is
+    `numpy.random.RandomState(seed)` (legacy MT19937, local state), so repeated calls on
+    the same group are byte-identical.
+    """
+    labels = np.asarray(labels).reshape(-1)
+    probs = np.asarray(probs, dtype=np.float64).reshape(-1)
+    if labels.size == 0 or np.unique(labels).size < 2:
+        return None, None, None
+    auroc = float(roc_auc_score(labels, probs))
+    rng = np.random.RandomState(int(seed))
+    n = int(labels.size)
+    values = []
+    for _ in range(int(n_bootstrap)):
+        indices = rng.randint(0, n, size=n)
+        sampled_labels = labels[indices]
+        if np.unique(sampled_labels).size < 2:
+            continue
+        values.append(float(roc_auc_score(sampled_labels, probs[indices])))
+    if not values:
+        return auroc, None, None
+    lower, upper = np.percentile(
+        np.asarray(values), [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)]
+    )
+    return auroc, float(lower), float(upper)
+
+
+SUBGROUP_METRIC_COLUMNS = [
+    "n",
+    "n_pos",
+    "prevalence",
+    "auroc",
+    "auroc_ci_lower",
+    "auroc_ci_upper",
+    "sensitivity",
+    "sensitivity_ci_lower",
+    "sensitivity_ci_upper",
+    "specificity",
+    "specificity_ci_lower",
+    "specificity_ci_upper",
+    "fpr",
+    "fpr_ci_lower",
+    "fpr_ci_upper",
+]
+
+
+def subgroup_metrics(
+    pred_df: pd.DataFrame,
+    demo_df: pd.DataFrame,
+    by: str,
+    tau: float,
+    id_col: str = "image_id",
+    label_col: str = "label",
+    prob_col: str = "prob",
+    alpha: float = 0.05,
+) -> pd.DataFrame:
+    """Per-group classification metrics for one demographic column.
+
+    Pure function: no file is written and no output path is assumed (the output path of
+    a subgroup table is still open). `pred_df` supplies one row per image
+    (`id_col`, `label_col`, `prob_col`) and `demo_df` supplies `id_col` plus the
+    grouping column `by` (e.g. `age_group`, `sex`). The two are joined on `id_col`
+    (demographics deduplicated on the first row per image); an image without a
+    demographics row, or with a missing `by` value, is reported as the `unknown` group.
+
+    Each returned row carries `n`, `n_pos`, `prevalence`, the AUROC with a two-sided
+    percentile bootstrap interval (fixed seed 42), and the `tau` operating point from
+    `classification_eval.threshold_metrics`: sensitivity and specificity with their
+    exact Clopper-Pearson intervals, and `fpr = 1 - specificity` with the mirrored
+    interval (`1 - upper`, `1 - lower`). `alpha` applies to every interval, including
+    the sensitivity/specificity/FPR bounds (recomputed here because
+    `threshold_metrics` fixes alpha=0.05). A categorical `by` (this module's `pd.cut`
+    age bands) is grouped on its plain values. Every value whose denominator is empty,
+    and every AUROC of a single-class group, is undefined and stored as a literal
+    `None` (object-dtype metric columns; no NaN coercion).
+
+    P §11.3 note: tube/drain and projection variables do not exist in the VinDr and
+    SIIM-ACR exports this module reads, so they are recorded as 'doğrulanamadı' in the
+    protocol and are not annotated here; only the columns actually present in `demo_df`
+    can be grouped.
+    """
+    for column in (id_col, label_col, prob_col):
+        if column not in pred_df.columns:
+            raise ValueError(f"pred_df is missing column {column!r}")
+    for column in (id_col, by):
+        if column not in demo_df.columns:
+            raise ValueError(f"demo_df is missing column {column!r}")
+    if pred_df[id_col].duplicated().any():
+        raise ValueError(
+            f"pred_df must hold one row per image; column {id_col!r} repeats"
+        )
+
+    predictions = pred_df[[id_col, label_col, prob_col]].copy()
+    demographics = demo_df[[id_col, by]].drop_duplicates(subset=id_col, keep="first")
+    merged = predictions.merge(demographics, on=id_col, how="left")
+    # A categorical `by` (e.g. this module's `pd.cut` age bands) cannot take the new
+    # 'unknown' category, so grouping runs on the plain object values.
+    group_values = merged[by]
+    if isinstance(group_values.dtype, pd.CategoricalDtype):
+        group_values = group_values.astype(object)
+    groups = group_values.where(group_values.notna(), UNKNOWN_GROUP)
+
+    rows = []
+    ordered_groups = sorted(
+        groups.unique(), key=lambda value: (value == UNKNOWN_GROUP, str(value))
+    )
+    for value in ordered_groups:
+        subset = merged[groups == value]
+        labels = subset[label_col].to_numpy()
+        probs = subset[prob_col].to_numpy(dtype=np.float64)
+        n = int(len(subset))
+        n_pos = int(np.count_nonzero(labels == 1))
+        operating = threshold_metrics(labels, probs, float(tau))
+        auroc, auroc_lower, auroc_upper = _auroc_with_bootstrap_ci(
+            labels, probs, alpha=alpha
+        )
+        # `threshold_metrics` fixes alpha=0.05; the requested alpha is applied here.
+        sensitivity_ci = (
+            clopper_pearson_interval(
+                operating["tp"], operating["tp"] + operating["fn"], alpha=alpha
+            )
+            if n_pos
+            else None
+        )
+        specificity_ci = (
+            clopper_pearson_interval(
+                operating["tn"], operating["tn"] + operating["fp"], alpha=alpha
+            )
+            if operating["tn"] + operating["fp"]
+            else None
+        )
+        specificity = operating["specificity"]
+        fpr = None if specificity is None else 1.0 - specificity
+        fpr_ci = (
+            None
+            if specificity_ci is None
+            else [1.0 - specificity_ci[1], 1.0 - specificity_ci[0]]
+        )
+        rows.append(
+            {
+                by: value,
+                "n": n,
+                "n_pos": n_pos,
+                "prevalence": (float(n_pos) / n) if n else None,
+                "auroc": auroc,
+                "auroc_ci_lower": auroc_lower,
+                "auroc_ci_upper": auroc_upper,
+                "sensitivity": operating["sensitivity"],
+                "sensitivity_ci_lower": (
+                    None if sensitivity_ci is None else sensitivity_ci[0]
+                ),
+                "sensitivity_ci_upper": (
+                    None if sensitivity_ci is None else sensitivity_ci[1]
+                ),
+                "specificity": specificity,
+                "specificity_ci_lower": (
+                    None if specificity_ci is None else specificity_ci[0]
+                ),
+                "specificity_ci_upper": (
+                    None if specificity_ci is None else specificity_ci[1]
+                ),
+                "fpr": fpr,
+                "fpr_ci_lower": None if fpr_ci is None else fpr_ci[0],
+                "fpr_ci_upper": None if fpr_ci is None else fpr_ci[1],
+            }
+        )
+    return _frame_with_literal_none(rows, [by] + SUBGROUP_METRIC_COLUMNS)
+
+
+def _frame_with_literal_none(
+    rows: list, columns: list
+) -> pd.DataFrame:
+    """Build the subgroup frame, keeping undefined metrics as literal `None`.
+
+    `pandas` coerces `None` in a float column to NaN; the metric columns are stored as
+    object dtype and every NaN is replaced by `None`, so "undefined" survives a
+    `to_dict`/JSON round trip as the protocol requires. Counts and prevalence stay
+    numeric.
+    """
+    frame = pd.DataFrame(rows, columns=columns)
+    for column in columns:
+        if column in ("n", "n_pos", "prevalence"):
+            continue
+        frame[column] = frame[column].astype(object).where(frame[column].notna(), None)
+    return frame
 
 
 def analyze_demographics(

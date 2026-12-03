@@ -19,7 +19,13 @@ predictions are saved keyed by ImageId for further analysis.
 #   subset of E2) and `chexlocalize` (E4 = the CheXlocalize classification
 #   manifest); both keep the ID-keyed CSV and the run's own tau, `source` is
 #   `vindr_test` / `chexlocalize_<split>`, and the E4 CSV additionally keeps `split`
-#   and `patient_id`. E2 ids come from its frozen manifest.
+#   and `patient_id`. E2 ids come from its frozen manifest. E4 patient identity is
+#   required: AUPRC/Brier and the τ/0.5 rate intervals use a patient-cluster
+#   bootstrap, while the single-model AUROC interval stays image-level
+#   (`auroc_ci_unit`). Missing patient ids raise instead of being claimed as
+#   clustering. Every row reports both operating points (`tau` and the fixed 0.5
+#   block) with the same confusion schema. `--n-bootstrap`/`--bootstrap-seed` set the
+#   one resampling policy.
 #   check: tests/corrected/test_e2_e4_eval.py::test_vindr_test_mode_writes_id_csv,
 #   ::test_chexlocalize_mode_keeps_split_and_patient_id,
 #   ::test_cli_help_lists_e2_e4_modes
@@ -93,9 +99,15 @@ from sharpness_matters.ptx.corrected.make_vindr_test import (
     WIDE_MANIFEST_NAME as VINDR_WIDE_MANIFEST,
     WIDE_SPLITS,
 )
+from sharpness_matters.ptx.corrected.threshold import verify_oof_artifacts
 from sharpness_matters.ptx.utils.classification_eval import (
-    auroc_confidence_interval,
+    binary_classification_metrics,
+    bootstrap_metric_ci,
     eval_res,
+    operating_point_block,
+    seeded_auroc_confidence_interval,
+    threshold_metrics,
+    validate_bootstrap_policy,
 )
 from sharpness_matters.ptx.utils.logging_utils import initialize_logger
 from sharpness_matters.config.load_config import cfg
@@ -146,6 +158,20 @@ def _chexlocalize_cohort_columns(
     missing = {"image_id", "split", "patient_id"} - set(manifest.columns)
     if missing:
         raise KeyError(f"{manifest_csv} is missing columns {sorted(missing)}")
+    patient_series = manifest["patient_id"]
+    if patient_series.isna().any():
+        raise RuntimeError(
+            f"CheXlocalize manifest {manifest_csv} has missing patient_id values; "
+            "E4 clustering cannot be claimed without patient identity"
+        )
+    empty_patients = [
+        str(value) for value in patient_series if str(value).strip() == ""
+    ]
+    if empty_patients:
+        raise RuntimeError(
+            f"CheXlocalize manifest {manifest_csv} has empty patient_id values; "
+            "E4 clustering cannot be claimed without patient identity"
+        )
     manifest_ids = [str(image_id) for image_id in manifest["image_id"]]
     if manifest_ids != list(ids):
         raise RuntimeError(
@@ -163,6 +189,8 @@ def fetch_results_per_resolution(
     img_size: int = 512,
     model_name: str = "resnet",
     validation_mode: str = "holdout",
+    n_bootstrap: int = 2000,
+    bootstrap_seed: int = 42,
 ) -> Dict[str, Any]:
     """
     Evaluate model performance for a specific image resolution and validation dataset.
@@ -173,16 +201,22 @@ def fetch_results_per_resolution(
         validation_mode (str): Validation dataset ('holdout', 'vindr_test',
             'vindr_wide' or 'chexlocalize'); each cohort reads its own frozen manifest.
             E5 has no mode here: it is evaluated only by run A (25 Kasım 2026 decision).
+        n_bootstrap, bootstrap_seed: Resample count and seed of the one bootstrap
+            policy; E4 uses the patient as the resampling unit.
 
     Returns:
         Dict[str, Any]: Dictionary containing evaluation metrics; `vindr_wide` adds the
             `sensitivity_label_any` AUROC block computed from the same predictions.
     """
+    n_bootstrap, bootstrap_seed = validate_bootstrap_policy(
+        n_bootstrap, bootstrap_seed
+    )
     # Extra ID-keyed prediction columns as (insert position, name, values); position
     # None appends. `vindr_wide` pins split/label_any between source and label.
     extra_columns: List[Tuple[Optional[int], str, list]] = []
     label_any_labels: Optional[np.ndarray] = None
     record_for_eval: Optional[Dict[str, Any]] = None
+    patients: Optional[np.ndarray] = None
     # Extract training files required to initialize dataset
     if validation_mode == "holdout":
         # B (§4.1 / §6): the internal holdout is a frozen ID+label cohort, verified as
@@ -269,6 +303,7 @@ def fetch_results_per_resolution(
             (None, "patient_id", cohort["patient_id"]),
         ]
         sources = [f"chexlocalize_{split}" for split in cohort["split"]]
+        patients = np.asarray(cohort["patient_id"], dtype=str)
     elif validation_mode == "vindr_wide":
         # B (§4.4 E2): E2 covers all 18,000 VinDr images; `vindr_test` is its
         # official-test subset. One frozen wide manifest carries both pre-registered
@@ -338,6 +373,13 @@ def fetch_results_per_resolution(
         # VinDataset parses its manifest in __init__; the temporary views can go now.
         shutil.rmtree(split_dir, ignore_errors=True)
         label_any_labels = np.asarray(label_any_values, dtype=int)
+        # Fail before the legacy npy/CSV writes: a single-class sensitivity rule has
+        # no AUROC and the model must not be scored into partial outputs.
+        if len(np.unique(label_any_labels)) < 2:
+            raise RuntimeError(
+                "sensitivity_label_any AUROC is undefined: the vindr_wide cohort has "
+                "one class under the any-vote rule"
+            )
         extra_columns = [
             (2, "split", split_values),
             (4, "label_any", label_any_values),
@@ -348,6 +390,11 @@ def fetch_results_per_resolution(
             + ", ".join(VALIDATION_MODES)
         )
     # Compute evaluation metrics for given resolution; predictions are ID-keyed
+    if record_for_eval is None:
+        record_for_eval = load_cv_record(model_name, img_size)
+    # The baseline tau is only usable when the winner's OOF run completed and its
+    # bound artifacts are intact; this is read-only and runs before any write.
+    verify_oof_artifacts(record_for_eval)
     pred_df, ensemble_metrics = eval_res(
         dataset,
         img_size,
@@ -357,6 +404,9 @@ def fetch_results_per_resolution(
         ids=ids,
         labels=np.asarray(expected, dtype=int),
         record=record_for_eval,
+        patients=patients,
+        n_bootstrap=n_bootstrap,
+        bootstrap_seed=bootstrap_seed,
     )
     # Stage 1 / Section 6.4: verify the ID order and labels match the dataset order
     if len(ids) != len(pred_df):
@@ -374,6 +424,63 @@ def fetch_results_per_resolution(
         raise RuntimeError(
             "Prediction order mismatch: dataset-order labels differ from eval labels"
         )
+    if label_any_labels is not None:
+        # E2 official-test subset: the SAME ensemble scores and one bootstrap
+        # policy, reported descriptively (protocol §4.4/§11.2).
+        test_mask = np.asarray(split_values) == "test"
+        test_labels = np.asarray(expected, dtype=int)[test_mask]
+        test_probs = pred_df["prob"].to_numpy()[test_mask]
+        n_test = int(test_labels.size)
+        n_pos_test = int(np.count_nonzero(test_labels == 1))
+        subset = {
+            "n": n_test,
+            "n_pos": n_pos_test,
+            "n_neg": n_test - n_pos_test,
+            "prevalence": (float(n_pos_test) / n_test) if n_test else None,
+            "threshold": float(ensemble_metrics["tau"]),
+        }
+        tau_point = threshold_metrics(
+            test_labels, test_probs, float(ensemble_metrics["tau"])
+        )
+        subset.update(operating_point_block(tau_point))
+        subset_scores = binary_classification_metrics(
+            test_labels, test_probs, float(ensemble_metrics["tau"])
+        )
+        subset["auroc"] = subset_scores["auc"]
+        subset["auprc"] = subset_scores["auprc"]
+        subset["brier"] = subset_scores["brier"]
+        subset["brier_reference"] = subset_scores["brier_reference"]
+        if subset_scores["auc"] is not None:
+            ci_low, ci_high = seeded_auroc_confidence_interval(
+                test_labels,
+                test_probs,
+                n_bootstrap=n_bootstrap,
+                seed=bootstrap_seed,
+            )
+            subset["auroc_ci"] = [
+                float(np.round(ci_low, 4)),
+                float(np.round(ci_high, 4)),
+            ]
+        else:
+            subset["auroc_ci"] = None
+        subset["auprc_ci"] = bootstrap_metric_ci(
+            test_labels,
+            test_probs,
+            "auprc",
+            n_bootstrap=n_bootstrap,
+            seed=bootstrap_seed,
+        )["ci"]
+        subset["brier_ci"] = bootstrap_metric_ci(
+            test_labels,
+            test_probs,
+            "brier",
+            n_bootstrap=n_bootstrap,
+            seed=bootstrap_seed,
+        )["ci"]
+        subset["threshold_0_5"] = operating_point_block(
+            threshold_metrics(test_labels, test_probs, 0.5)
+        )
+        ensemble_metrics["subset_test"] = subset
     # Save predictions to avoid re-running for stat analysis
     out_dir = Path(HOME) / "output" / "classif_preds"
     os.makedirs(out_dir, exist_ok=True)
@@ -397,19 +504,20 @@ def fetch_results_per_resolution(
     if label_any_labels is not None:
         # §4.4 E2: the sensitivity row reuses the SAME ensemble predictions; only the
         # label definition changes (>= 1 reader vote), so the model is not re-run.
-        if len(np.unique(label_any_labels)) < 2:
-            raise RuntimeError(
-                "sensitivity_label_any AUROC is undefined: the vindr_wide cohort has "
-                "one class under the any-vote rule"
-            )
         any_probs = pred_df["prob"].to_numpy().astype(np.float64)
-        ci_low, ci_high = auroc_confidence_interval(label_any_labels, any_probs)
+        ci_low, ci_high = seeded_auroc_confidence_interval(
+            label_any_labels,
+            any_probs,
+            n_bootstrap=n_bootstrap,
+            seed=bootstrap_seed,
+        )
         ensemble_metrics["sensitivity_label_any"] = {
             "auc": float(np.round(roc_auc_score(label_any_labels, any_probs), 4)),
             "auroc_ci": [
                 float(np.round(ci_low, 4)),
                 float(np.round(ci_high, 4)),
             ],
+            "auroc_ci_unit": "image",
             "n_pos": int((label_any_labels == 1).sum()),
             "n_neg": int((label_any_labels == 0).sum()),
         }
@@ -424,7 +532,21 @@ def fetch_results_per_resolution(
     help="Choose validation dataset: holdout (internal holdout), vindr_test or "
     "vindr_wide (E2 official-test subset / all 18,000 images) or chexlocalize (E4)",
 )
-def main(validation_mode: str) -> None:
+@click.option(
+    "--n-bootstrap",
+    default=2000,
+    type=click.IntRange(min=1),
+    show_default=True,
+    help="Bootstrap resamples for AUPRC/Brier and rate intervals (patient unit on E4).",
+)
+@click.option(
+    "--bootstrap-seed",
+    default=42,
+    type=click.IntRange(min=0, max=2**32 - 1),
+    show_default=True,
+    help="Seed of that bootstrap (the model seed is not reused).",
+)
+def main(validation_mode: str, n_bootstrap: int, bootstrap_seed: int) -> None:
     """
     Main function to run the evaluation for the baseline resolution.
 
@@ -432,6 +554,7 @@ def main(validation_mode: str) -> None:
         validation_mode (str): Validation dataset ('holdout', 'vindr_test',
             'vindr_wide' or 'chexlocalize'); E5 is evaluated only by run A, so it is
             not a mode here (25 Kasım 2026 decision).
+        n_bootstrap, bootstrap_seed: Bootstrap policy (E4 resamples patients).
     """
     seed = 42
     pl.seed_everything(seed)
@@ -442,7 +565,13 @@ def main(validation_mode: str) -> None:
         out = []
         # B (Section 5.1): only the baseline resolution is evaluated in stage 2
         for img_size in [512]:
-            res = fetch_results_per_resolution(img_size, model_name, validation_mode)
+            res = fetch_results_per_resolution(
+                img_size,
+                model_name,
+                validation_mode,
+                n_bootstrap=n_bootstrap,
+                bootstrap_seed=bootstrap_seed,
+            )
             res["img_size"] = img_size
             out.append(res)
             df = pd.DataFrame(out)

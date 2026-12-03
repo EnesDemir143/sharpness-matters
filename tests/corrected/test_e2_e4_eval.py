@@ -61,6 +61,11 @@ def no_worker_spawn(monkeypatch):
 def ckpt_dir(tmp_path, monkeypatch):
     root = tmp_path / "checkpoints"
     monkeypatch.setattr(cfg.ptx.model, "checkpoint_dir", str(root))
+    # The production gate verifies the OOF completion record; these synthetic
+    # checkpoints write only a cv record, so the gate is a no-op here.
+    monkeypatch.setattr(
+        evaluate_kfold, "verify_oof_artifacts", lambda record, **kwargs: record
+    )
     return root
 
 
@@ -425,6 +430,17 @@ def test_vindr_test_mode_writes_id_csv(tmp_path, monkeypatch, ckpt_dir):
     assert captured["root_dir"] == str(tmp_path / "vindr_test")
     assert captured["img_size"] == IMG_SIZE
     assert metrics["tau"] == pytest.approx(0.7)
+    # Protocol §15 columns come from the same ensemble probability and tau.
+    assert metrics["ppv"] == pytest.approx(1.0)
+    assert metrics["npv"] == pytest.approx(1.0)
+    assert metrics["mcc"] == pytest.approx(1.0)
+    assert metrics["balanced_acc"] == pytest.approx(1.0)
+    assert metrics["brier"] == pytest.approx(0.1425)
+    assert metrics["brier_reference"] == pytest.approx(0.25)
+    assert metrics["acc_always_negative"] == pytest.approx(0.5)
+    assert len(metrics["ppv_ci"]) == 2 and len(metrics["npv_ci"]) == 2
+    assert len(metrics["specificity_ci"]) == 2
+    assert len(metrics["auprc_ci"]) == 2
 
     ids_csv = (
         tmp_path
@@ -439,6 +455,46 @@ def test_vindr_test_mode_writes_id_csv(tmp_path, monkeypatch, ckpt_dir):
     assert list(frame["label"]) == LABELS
     assert "split" not in frame.columns
     assert "patient_id" not in frame.columns
+
+
+def test_oof_gate_fires_before_any_baseline_output(tmp_path, monkeypatch, ckpt_dir):
+    _write_record(ckpt_dir, FOLD_BIASES, tau=0.7)
+    manifests = tmp_path / "manifests"
+    _freeze_manifest(
+        manifests / "vindr_test.csv",
+        pd.DataFrame({"image_id": IDS, "label": LABELS}),
+        "E2 VinDr official test manifest",
+    )
+    monkeypatch.setattr(evaluate_kfold, "manifest_dir", lambda: manifests)
+    monkeypatch.setattr(evaluate_kfold, "HOME", tmp_path)
+    monkeypatch.setattr(cfg.ptx.vindr, "test_root_dir", str(tmp_path / "vindr_test"))
+    monkeypatch.setattr(evaluate_kfold, "CNNBinaryClassifier", TinyClassifier)
+    monkeypatch.setattr(
+        evaluate_kfold,
+        "VinDataset",
+        lambda manifest_csv=None, root_dir=None, img_size=None, transform=None: LogitDataset(
+            LOGITS, LABELS, ids=IDS
+        ),
+    )
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("OOF artifacts missing")
+
+    reached = []
+    monkeypatch.setattr(evaluate_kfold, "verify_oof_artifacts", refuse)
+    monkeypatch.setattr(
+        evaluate_kfold,
+        "eval_res",
+        lambda *args, **kwargs: reached.append(True),
+    )
+
+    with pytest.raises(RuntimeError, match="OOF artifacts"):
+        evaluate_kfold.fetch_results_per_resolution(
+            IMG_SIZE, MODEL_NAME, "vindr_test"
+        )
+    assert reached == []
+    out_dir = tmp_path / "output" / "classif_preds"
+    assert not out_dir.exists() or not list(out_dir.iterdir())
 
 
 # ------------------------------------------------------------------ E4 evaluation path
@@ -507,7 +563,16 @@ def test_chexlocalize_mode_keeps_split_and_patient_id(
     monkeypatch.setattr(evaluate_kfold, "CNNBinaryClassifier", TinyClassifier)
     _install_fake_chexlocalize(monkeypatch)
 
-    evaluate_kfold.fetch_results_per_resolution(IMG_SIZE, MODEL_NAME, "chexlocalize")
+    metrics = evaluate_kfold.fetch_results_per_resolution(
+        IMG_SIZE, MODEL_NAME, "chexlocalize", n_bootstrap=20, bootstrap_seed=5
+    )
+    # E4 has patient identity: AP/Brier and rate intervals use the patient cluster;
+    # the single-model AUROC interval stays image-level and says so.
+    assert metrics["uncertainty_unit"] == "patient"
+    assert metrics["n_clusters"] == 4
+    assert metrics["bootstrap"]["unit"] == "patient"
+    assert metrics["bootstrap"]["n"] == 20
+    assert metrics["auroc_ci_unit"] == "image"
 
     ids_csv = (
         tmp_path
@@ -524,6 +589,23 @@ def test_chexlocalize_mode_keeps_split_and_patient_id(
     assert list(frame["split"]) == [row[1] for row in E4_ROWS]
     assert list(frame["patient_id"]) == [row[2] for row in E4_ROWS]
     assert list(frame["label"]) == [row[3] for row in E4_ROWS]
+
+
+def test_chexlocalize_missing_patient_id_raises(tmp_path):
+    manifest_csv = tmp_path / "chexlocalize_cls.csv"
+    pd.DataFrame(
+        {
+            "image_id": ["img0", "img1"],
+            "split": ["test", "test"],
+            "patient_id": ["p0", ""],
+            "label": [1, 0],
+        }
+    ).to_csv(manifest_csv, index=False)
+
+    with pytest.raises(RuntimeError, match="patient_id"):
+        evaluate_kfold._chexlocalize_cohort_columns(
+            manifest_csv, ["img0", "img1"]
+        )
 
 
 def test_chexlocalize_manifest_order_mismatch_raises(tmp_path):
@@ -626,6 +708,25 @@ def test_vindr_wide_mode_writes_both_labels(tmp_path, monkeypatch, ckpt_dir):
     assert len(block["auroc_ci"]) == 2
     assert block["auroc_ci"][0] <= block["auroc_ci"][1]
 
+    # E2 official-test subset: computed from the same saved probabilities, with the
+    # same bootstrap policy and the extended two-threshold schema.
+    subset = metrics["subset_test"]
+    test_rows = frame["split"].to_numpy() == "test"
+    assert subset["n"] == 2 and subset["n_pos"] == 1 and subset["n_neg"] == 1
+    assert subset["auroc"] == pytest.approx(
+        round(roc_auc_score(main_labels[test_rows], probs[test_rows]), 4)
+    )
+    assert subset["auprc"] == pytest.approx(1.0)
+    assert subset["brier"] == pytest.approx(
+        float(np.mean((probs[test_rows] - main_labels[test_rows]) ** 2))
+    )
+    assert len(subset["auroc_ci"]) == 2
+    assert len(subset["auprc_ci"]) == 2
+    assert len(subset["brier_ci"]) == 2
+    assert subset["threshold_0_5"]["threshold"] == 0.5
+    for key in ("tp", "fp", "fn", "tn", "ppv", "npv", "sensitivity_ci", "specificity_ci"):
+        assert key in subset
+
 
 # -------------------------------------------------------------------------------- CLI
 
@@ -637,6 +738,8 @@ def test_cli_help_lists_e2_e4_modes():
     assert "vindr_test" in result.output
     assert "vindr_wide" in result.output
     assert "chexlocalize" in result.output
+    assert "--n-bootstrap" in result.output
+    assert "--bootstrap-seed" in result.output
 
 
 def test_cli_no_longer_accepts_e5_evaluation():
